@@ -1,0 +1,385 @@
+package platform
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+type rental struct {
+	ID            string    `json:"id"`
+	InstanceID    string    `json:"instance_id"`
+	TenantID      string    `json:"tenant_id"`
+	TenantName    string    `json:"tenant_name"`
+	InstanceName  string    `json:"instance_name"`
+	InstanceIndex string    `json:"vm_index"`
+	StartsAt      time.Time `json:"starts_at"`
+	EndsAt        time.Time `json:"ends_at"`
+}
+
+type poolDevice struct {
+	ID       string     `json:"id"`
+	Name     string     `json:"name"`
+	Index    string     `json:"vm_index"`
+	Host     string     `json:"host_name"`
+	State    string     `json:"state"`
+	Ready    bool       `json:"ready"`
+	RentalID *string    `json:"rental_id"`
+	Tenant   *string    `json:"tenant"`
+	EndsAt   *time.Time `json:"ends_at"`
+}
+
+func readySQL(cutoff string) string {
+	return `COALESCE(i.state='ready' AND h.discovery_ok AND h.token_hash IS NOT NULL AND h.last_seen>` + cutoff + `,false)`
+}
+
+func (s *Server) listPool(w http.ResponseWriter, r *http.Request) error {
+	if _, err := s.identify(r, false, true); err != nil {
+		return err
+	}
+	rows, err := s.db.Query(r.Context(), `
+		SELECT i.id,i.name,i.vm_index,h.name,COALESCE(p.state,'unlisted'),`+readySQL("$1")+`,r.id,u.username,r.ends_at
+		FROM instances i JOIN hosts h ON h.id=i.host_id
+		LEFT JOIN rental_pool p ON p.instance_id=i.id
+		LEFT JOIN rentals r ON r.instance_id=p.instance_id AND r.status='active'
+		LEFT JOIN users u ON u.id=r.tenant_id
+		ORDER BY h.name,h.id,CASE WHEN i.vm_index ~ '^[0-9]+$' THEN i.vm_index::numeric END,i.vm_index,i.id`,
+		time.Now().Add(-hostTTL))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	result := []poolDevice{}
+	for rows.Next() {
+		var device poolDevice
+		if err := rows.Scan(&device.ID, &device.Name, &device.Index, &device.Host, &device.State, &device.Ready,
+			&device.RentalID, &device.Tenant, &device.EndsAt); err != nil {
+			return err
+		}
+		result = append(result, device)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	writeJSON(w, 200, result)
+	return nil
+}
+
+func (s *Server) enrollDevice(w http.ResponseWriter, r *http.Request) error {
+	ctx, key := r.Context(), r.PathValue("instance")
+	changed := false
+	if err := s.adminWrite(r, func(tx pgx.Tx, actor user) error {
+		if _, err := accessEnd(ctx, tx, actor, key); err != nil {
+			return err
+		}
+		result, err := tx.Exec(ctx, `INSERT INTO rental_pool(instance_id,state) VALUES($1,'cleaning') ON CONFLICT DO NOTHING`, key)
+		if err != nil {
+			return err
+		}
+		changed = result.RowsAffected() == 1
+		if changed {
+			return audit(ctx, tx, actor, "pool.enrolled", key)
+		}
+		return nil
+	}, func() {
+		if changed {
+			s.endInstancePreviews(key)
+		}
+	}); err != nil {
+		return err
+	}
+	w.WriteHeader(204)
+	return nil
+}
+
+func lockPoolDevice(ctx context.Context, tx pgx.Tx, key string) (state string, ready bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT p.state,`+readySQL("$2")+` FROM rental_pool p
+		JOIN instances i ON i.id=p.instance_id JOIN hosts h ON h.id=i.host_id
+		WHERE p.instance_id=$1 FOR UPDATE OF p`, key, time.Now().Add(-hostTTL)).Scan(&state, &ready)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = fail(404, "实例尚未入池")
+	}
+	return state, ready, err
+}
+
+func (s *Server) confirmCleanup(w http.ResponseWriter, r *http.Request) error {
+	var body struct {
+		Cleaned bool `json:"cleaned"`
+	}
+	if err := readJSON(w, r, 4096, &body); err != nil {
+		return err
+	}
+	if !body.Cleaned {
+		return fail(422, "请先确认实例已完成清理")
+	}
+	ctx, key := r.Context(), r.PathValue("instance")
+	changed := false
+	if err := s.adminWrite(r, func(tx pgx.Tx, actor user) error {
+		state, ready, err := lockPoolDevice(ctx, tx, key)
+		if err != nil {
+			return err
+		}
+		if state == "available" {
+			return nil
+		}
+		if state != "cleaning" {
+			return fail(409, "当前实例不处于待清理状态")
+		}
+		if !ready {
+			return fail(409, "主机或 ADB 实例暂不可用")
+		}
+		if _, err := tx.Exec(ctx, `UPDATE rental_pool SET state='available',updated_at=statement_timestamp() WHERE instance_id=$1`, key); err != nil {
+			return err
+		}
+		changed = true
+		return audit(ctx, tx, actor, "pool.cleaned", key)
+	}, func() {
+		if changed {
+			s.endInstancePreviews(key)
+		}
+	}); err != nil {
+		return err
+	}
+	w.WriteHeader(204)
+	return nil
+}
+
+func (s *Server) issueRental(w http.ResponseWriter, r *http.Request) error {
+	var body struct {
+		InstanceID string    `json:"instance_id"`
+		TenantID   string    `json:"tenant_id"`
+		EndsAt     time.Time `json:"ends_at"`
+	}
+	if err := readJSON(w, r, 4096, &body); err != nil {
+		return err
+	}
+	if !short(body.InstanceID, 128) || !short(body.TenantID, 128) || body.EndsAt.IsZero() {
+		return fail(422, "请选择实例、租户和到期时间")
+	}
+	ctx := r.Context()
+	created := rental{ID: id(), InstanceID: body.InstanceID, TenantID: body.TenantID}
+	if err := s.adminWrite(r, func(tx pgx.Tx, actor user) error {
+		state, ready, err := lockPoolDevice(ctx, tx, body.InstanceID)
+		if err != nil {
+			return err
+		}
+		if state != "available" {
+			return fail(409, "只有空闲实例可以发租")
+		}
+		if !ready {
+			return fail(409, "主机或 ADB 实例暂不可用")
+		}
+		if err := tx.QueryRow(ctx, `SELECT username FROM users WHERE id=$1 AND role='tenant' AND enabled FOR SHARE`, body.TenantID).
+			Scan(&created.TenantName); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return fail(422, "请选择启用的租户账号")
+			}
+			return err
+		}
+		if err := tx.QueryRow(ctx, `SELECT statement_timestamp()`).Scan(&created.StartsAt); err != nil {
+			return err
+		}
+		created.EndsAt = body.EndsAt.UTC().Truncate(time.Microsecond)
+		if !created.EndsAt.After(created.StartsAt) || created.EndsAt.Year() > 9999 {
+			return fail(422, "到期时间必须在将来")
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO rentals(id,instance_id,tenant_id,starts_at,ends_at) VALUES($1,$2,$3,$4,$5)`,
+			created.ID, body.InstanceID, body.TenantID, created.StartsAt, created.EndsAt); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				return fail(409, "该实例已有生效租约")
+			}
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE rental_pool SET state='leased',updated_at=statement_timestamp() WHERE instance_id=$1`, body.InstanceID); err != nil {
+			return err
+		}
+		return audit(ctx, tx, actor, "rental.issued", created.ID)
+	}, func() { s.endInstancePreviews(body.InstanceID) }); err != nil {
+		return err
+	}
+	writeJSON(w, 201, map[string]any{"id": created.ID, "instance_id": created.InstanceID,
+		"tenant_id": created.TenantID, "starts_at": created.StartsAt, "ends_at": created.EndsAt})
+	return nil
+}
+
+func (s *Server) updateRentalDeadline(w http.ResponseWriter, r *http.Request) error {
+	var body struct {
+		EndsAt time.Time `json:"ends_at"`
+	}
+	if err := readJSON(w, r, 4096, &body); err != nil {
+		return err
+	}
+	end := body.EndsAt.UTC().Truncate(time.Microsecond)
+	if end.IsZero() || end.Year() > 9999 {
+		return fail(422, "请填写有效的到期时间")
+	}
+	ctx, key := r.Context(), r.PathValue("rental")
+	var instance, tenant string
+	var shorten bool
+	if err := s.adminWrite(r, func(tx pgx.Tx, actor user) error {
+		var status, poolState string
+		var oldEnd, now time.Time
+		err := tx.QueryRow(ctx, `SELECT r.instance_id,r.tenant_id,r.status,p.state,r.ends_at,clock_timestamp()
+			FROM rentals r JOIN rental_pool p ON p.instance_id=r.instance_id
+			WHERE r.id=$1 FOR UPDATE OF p,r`, key).Scan(&instance, &tenant, &status, &poolState, &oldEnd, &now)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fail(404, "租约不可用")
+		}
+		if err != nil {
+			return err
+		}
+		if status != "active" || poolState != "leased" || !oldEnd.After(now) {
+			return fail(409, "只有生效中的租约可以修改期限")
+		}
+		if !end.After(now) {
+			return fail(422, "到期时间必须在将来")
+		}
+		if end.Equal(oldEnd) {
+			return nil
+		}
+		result, err := tx.Exec(ctx, `UPDATE rentals SET ends_at=$1
+			WHERE id=$2 AND status='active' AND ends_at>clock_timestamp() AND $1>clock_timestamp()`, end, key)
+		if err != nil {
+			return err
+		}
+		if result.RowsAffected() != 1 {
+			return fail(409, "到期状态已变化，请刷新后再试")
+		}
+		shorten = end.Before(oldEnd)
+		return audit(ctx, tx, actor, "rental.expiry_changed", key)
+	}, func() {
+		if shorten {
+			s.run.limitRental(instance, tenant, end)
+		}
+	}); err != nil {
+		return err
+	}
+	w.WriteHeader(204)
+	return nil
+}
+
+func (s *Server) listRentals(w http.ResponseWriter, r *http.Request) error {
+	account, err := s.identify(r, false, false)
+	if err != nil {
+		return err
+	}
+	if account.Role != "tenant" {
+		return fail(403, "需要租户账号")
+	}
+	rows, err := s.db.Query(r.Context(), `SELECT r.id,r.instance_id,i.name,i.vm_index,r.starts_at,r.ends_at
+		FROM rentals r JOIN instances i ON i.id=r.instance_id
+		WHERE r.tenant_id=$1 AND r.status='active' AND r.ends_at>statement_timestamp() ORDER BY r.ends_at`, account.ID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	result := []rental{}
+	for rows.Next() {
+		var entry rental
+		entry.TenantID, entry.TenantName = account.ID, account.Username
+		if err := rows.Scan(&entry.ID, &entry.InstanceID, &entry.InstanceName, &entry.InstanceIndex, &entry.StartsAt, &entry.EndsAt); err != nil {
+			return err
+		}
+		result = append(result, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	writeJSON(w, 200, result)
+	return nil
+}
+
+func (s *Server) returnRental(w http.ResponseWriter, r *http.Request) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	actor, err := s.identify(r, true, false)
+	if err != nil {
+		return err
+	}
+	if actor.Role != "tenant" && actor.Role != "admin" {
+		return fail(403, "需要租户或管理员账号")
+	}
+	ctx, key := r.Context(), r.PathValue("rental")
+	var device string
+	changed := false
+	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var state string
+		err := tx.QueryRow(ctx, `SELECT instance_id,status FROM rentals
+			WHERE id=$1 AND ($2='admin' OR tenant_id=$3)`, key, actor.Role, actor.ID).Scan(&device, &state)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fail(404, "租约不可用")
+		}
+		if err != nil || state != "active" {
+			return err
+		}
+		if _, _, err := lockPoolDevice(ctx, tx, device); err != nil {
+			return err
+		}
+		status := "returned"
+		if actor.Role == "admin" {
+			status = "terminated"
+		}
+		err = tx.QueryRow(ctx, `UPDATE rentals SET status=CASE WHEN ends_at<=statement_timestamp() THEN 'expired' ELSE $2 END,
+			closed_at=statement_timestamp() WHERE id=$1 AND status='active' RETURNING status`, key, status).Scan(&status)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE rental_pool SET state='cleaning',updated_at=statement_timestamp() WHERE instance_id=$1`, device); err != nil {
+			return err
+		}
+		changed = true
+		return audit(ctx, tx, actor, "rental."+status, key)
+	}); err != nil {
+		return err
+	}
+	if changed {
+		s.endInstancePreviews(device)
+	}
+	w.WriteHeader(204)
+	return nil
+}
+
+func (s *Server) expireRentals(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Keep the state transition and the expiry audit in the same transaction.
+	rows, err := s.db.Query(ctx, `
+		WITH due AS MATERIALIZED (
+			SELECT r.id FROM rental_pool p JOIN rentals r ON r.instance_id=p.instance_id
+			WHERE r.status='active' AND r.ends_at<=statement_timestamp()
+			ORDER BY p.instance_id FOR UPDATE OF p SKIP LOCKED
+		), ended AS (
+			UPDATE rentals r SET status='expired',closed_at=statement_timestamp()
+			FROM due WHERE r.id=due.id AND r.status='active' RETURNING r.id,r.instance_id
+		), reclaim AS (
+			UPDATE rental_pool p SET state='cleaning',updated_at=statement_timestamp()
+			FROM ended WHERE ended.instance_id=p.instance_id
+		), recorded AS (
+			INSERT INTO audit(occurred,actor,action,target)
+			SELECT statement_timestamp(),'system','rental.expired',id FROM ended
+		) SELECT instance_id FROM ended`)
+	if err != nil {
+		return err
+	}
+	instances, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	for _, device := range instances {
+		s.endInstancePreviews(device)
+	}
+	return nil
+}
+
+func (s *Server) endInstancePreviews(device string) {
+	s.run.stop(func(current preview) bool { return current.instance == device })
+	delete(s.run.captures, device)
+}

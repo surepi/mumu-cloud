@@ -1,0 +1,22 @@
+[Unit]
+Description=MuMu Go PostgreSQL pilot
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=simple
+User=mumu-cloud
+Group=mumu-cloud
+WorkingDirectory=/opt/mumu-cloud
+EnvironmentFile=/etc/mumu-cloud-go/database.env
+ExecStart=/opt/mumu-cloud/go/bin/mumu-cloud serve --listen 127.0.0.1:8001 --insecure-local --web-root mumu_cloud/static
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

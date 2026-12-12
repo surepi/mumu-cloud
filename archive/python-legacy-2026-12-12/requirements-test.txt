@@ -1,0 +1,3 @@
+-r requirements-cloud.txt
+-r requirements-agent.txt
+httpx>=0.27,<1

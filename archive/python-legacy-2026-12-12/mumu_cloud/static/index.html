@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111926">
+  <title>MuMu 云管平台</title>
+  <link rel="stylesheet" href="/assets/site.css">
+  <script defer src="/assets/site.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">M</span><span>MuMu 云管平台</span></div>
+      <nav id="navigation" aria-label="主导航" hidden>
+        <button type="button" id="devicesTab" class="nav-button selected" aria-current="page">实例</button>
+        <button type="button" id="adminTab" class="nav-button" hidden>管理</button>
+      </nav>
+      <div id="account" hidden><span id="accountName"></span> <button type="button" id="logout" class="quiet">退出</button></div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <p id="notice" role="status" class="notice" hidden></p>
+    <section id="loginPanel" class="panel login" hidden>
+      <h1>登录</h1>
+      <form id="loginForm" class="stack">
+        <label>账号<input name="username" autocomplete="username" required maxlength="80" autofocus></label>
+        <label>密码<input name="password" type="password" autocomplete="current-password" required maxlength="256"></label>
+        <button class="primary">登录</button>
+        <p id="loginError" class="error" role="alert" hidden></p>
+      </form>
+    </section>
+
+    <section id="devicesPanel" hidden>
+      <div class="title-row">
+        <div><h1>模拟器实例</h1><p id="deviceCount" class="subtitle"></p></div>
+        <button id="reload" class="secondary" type="button">刷新</button>
+      </div>
+
+      <section id="previewsPanel" class="preview-section" aria-labelledby="previewsHeading" hidden>
+        <div class="section-heading"><h2 id="previewsHeading">正在预览</h2><button id="closeAll" class="quiet" type="button">关闭全部</button></div>
+        <div id="previews" class="preview-grid"></div>
+      </section>
+
+      <div class="panel">
+        <form id="filters" class="filters">
+          <label>主机<select name="host" id="hostFilter"><option value="">全部主机</option></select></label>
+          <label>实例状态<select name="state"><option value="">全部状态</option><option value="ready">可用</option><option value="starting">启动中</option><option value="stopped">已停止</option><option value="missing">未发现</option><option value="unknown">未知</option></select></label>
+        </form>
+        <div id="deviceTable"></div>
+        <div class="pagination">
+          <button type="button" id="previousPage" class="secondary">上一页</button>
+          <span id="pageLabel"></span>
+          <button type="button" id="nextPage" class="secondary">下一页</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="adminPanel" hidden>
+      <div class="title-row"><h1>平台管理</h1></div>
+      <div class="admin-grid">
+        <section class="panel admin-panel">
+          <h2>Windows 主机</h2>
+          <form id="hostForm" class="inline-form">
+            <label>主机名称<input name="name" placeholder="例如 Windows 01" required maxlength="120"></label>
+            <button class="primary">添加主机</button>
+          </form>
+          <div id="hosts"></div>
+        </section>
+        <section class="panel admin-panel">
+          <h2>观看账号</h2>
+          <form id="viewerForm" class="inline-form">
+            <label>用户名<input name="username" autocomplete="off" required maxlength="80" pattern="[a-zA-Z0-9._\-]+"></label>
+            <label>初始密码<input name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="256"></label>
+            <button class="primary">添加账号</button>
+          </form>
+          <div id="users"></div>
+        </section>
+      </div>
+      <section id="grantsPanel" class="panel admin-panel" hidden>
+        <div class="section-heading"><h2 id="grantsHeading">实例授权</h2><button id="hideGrants" type="button" class="quiet">关闭</button></div>
+        <div id="grantTable"></div>
+        <div class="pagination">
+          <button id="grantPrevious" class="secondary" type="button">上一页</button>
+          <span id="grantPageLabel"></span>
+          <button id="grantNext" class="secondary" type="button">下一页</button>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <dialog id="tokenDialog">
+    <h2>主机接入令牌</h2>
+    <p>关闭后将隐藏令牌。请先复制并填入 Windows 采集端配置。</p>
+    <label>接入令牌<textarea id="hostToken" rows="2" readonly spellcheck="false"></textarea></label>
+    <div class="dialog-actions">
+      <button id="copyToken" type="button" class="secondary">复制</button>
+      <form method="dialog"><button class="primary">关闭</button></form>
+    </div>
+  </dialog>
+</body>
+</html>

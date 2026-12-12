@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuMu 六路实时画面</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px;
+    background: #12151a;
+    color: #e8eaed;
+    font: 14px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 18px;
+  }
+  h1 { font-size: 18px; font-weight: 600; margin: 0; }
+  .sub { color: #98a0aa; font-size: 12px; margin-top: 2px; }
+  button {
+    background: #2a3038;
+    color: #e8eaed;
+    border: 1px solid #3a424c;
+    border-radius: 6px;
+    padding: 7px 14px;
+    font: inherit;
+    cursor: pointer;
+  }
+  button:hover { background: #343c46; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .grid.single { grid-template-columns: minmax(0, 1fr); max-width: 420px; margin-inline: auto; }
+  .card {
+    background: #1b1f26;
+    border: 1px solid #2b323b;
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 12px;
+    border-bottom: 1px solid #2b323b;
+  }
+  .name { font-weight: 600; font-size: 13px; }
+  .serial { color: #98a0aa; font-size: 11px; font-family: ui-monospace, Consolas, monospace; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #777; flex: none; }
+  .dot.on { background: #4ade80; }
+  .dot.off { background: #f87171; }
+  .screen { background: #000; aspect-ratio: 9 / 16; position: relative; }
+  .screen img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .foot {
+    padding: 7px 12px;
+    font-size: 11px;
+    color: #98a0aa;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+  }
+  .err { color: #f87171; }
+  @media (max-width: 900px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 560px) { .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1 id="title">MuMu 画面</h1>
+    <div class="sub" id="message">ADB 截图 · 每 5 秒刷新</div>
+  </div>
+  <button id="pauseBtn" hidden>暂停采集</button>
+</header>
+<div class="grid" id="grid"></div>
+
+<script>
+const isAdmin = location.pathname.endsWith("/admin/");
+const grid = document.getElementById("grid");
+const pauseBtn = document.getElementById("pauseBtn");
+const message = document.getElementById("message");
+const rendered = new Set();
+grid.classList.toggle("single", !isAdmin);
+pauseBtn.hidden = !isAdmin;
+document.getElementById("title").textContent = isAdmin ? "MuMu 六路实时画面" : "MuMu 单路观看";
+
+function addDevice(serial, name) {
+  const card = document.createElement("div");
+  card.className = "card";
+  card.id = "card-" + serial;
+  card.innerHTML = `
+    <div class="head">
+      <div><div class="name">${name}</div><div class="serial">${serial}</div></div>
+      <div class="dot" id="dot-${serial}"></div>
+    </div>
+    <div class="screen"><img id="img-${serial}" alt="${name}"></div>
+    <div class="foot" id="foot-${serial}">等待首帧…</div>`;
+  grid.appendChild(card);
+  rendered.add(serial);
+  refreshImage(serial);
+}
+
+function refreshImage(serial) {
+  const path = isAdmin ? `frame/${encodeURIComponent(serial)}` : "frame";
+  document.getElementById("img-" + serial).src = `${path}?t=${Date.now()}`;
+}
+
+function refreshImages() {
+  if (document.hidden) return;
+  for (const serial of rendered) refreshImage(serial);
+}
+setInterval(refreshImages, 5000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshImages(); });
+
+async function pollStatus() {
+  try {
+    const response = await fetch("status");
+    if (!response.ok) throw new Error();
+    const list = await response.json();
+    message.textContent = list[0]?.paused ? "采集已暂停" : "ADB 截图 · 每 5 秒刷新";
+    for (const s of list) {
+      if (!rendered.has(s.serial)) addDevice(s.serial, s.name);
+      const dot = document.getElementById("dot-" + s.serial);
+      dot.className = "dot " + (s.online ? "on" : "off");
+      const age = s.age === null ? "等待首帧" : s.age + " 秒前";
+      const foot = document.getElementById("foot-" + s.serial);
+      foot.textContent = isAdmin
+        ? `${age} · ${(s.size / 1024).toFixed(0)}KB · 成功 ${s.ok} / 失败 ${s.fail} · ${s.last_ms}ms`
+        : age;
+      if (s.error) {
+        const error = document.createElement("span");
+        error.className = "err";
+        error.textContent = s.error;
+        foot.appendChild(error);
+      }
+    }
+    if (isAdmin) pauseBtn.textContent = list[0]?.paused ? "继续采集" : "暂停采集";
+  } catch (e) {
+    message.textContent = "暂时无法获取状态，请检查连接或刷新页面。";
+  }
+}
+pollStatus();
+setInterval(pollStatus, 2000);
+
+if (isAdmin) pauseBtn.onclick = async () => {
+  pauseBtn.disabled = true;
+  try {
+    const response = await fetch("pause", { method: "POST", headers: { "X-MuMu-Action": "toggle-pause" } });
+    if (!response.ok) throw new Error();
+    await pollStatus();
+  } catch (e) {
+    message.textContent = "未能切换采集状态。";
+  } finally {
+    pauseBtn.disabled = false;
+  }
+};
+</script>
+</body>
+</html>

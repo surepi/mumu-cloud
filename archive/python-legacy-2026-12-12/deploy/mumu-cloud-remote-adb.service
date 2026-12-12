@@ -1,0 +1,27 @@
+[Unit]
+Description=MuMu remote ADB collector
+Wants=network-online.target
+After=network-online.target mumu-cloud.service
+Requires=mumu-cloud.service
+
+[Service]
+Type=simple
+User=mumu-adb
+Group=mumu-adb
+WorkingDirectory=/opt/mumu-cloud
+StateDirectory=mumu-adb
+StateDirectoryMode=0700
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=NO_PROXY=127.0.0.1,localhost
+ExecStart=/opt/mumu-cloud/.venv/bin/python -m mumu_agent --config /etc/mumu-cloud/remote-adb.json
+Restart=on-failure
+RestartSec=4
+UMask=0077
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,24 @@
+[Unit]
+Description=MuMu cloud platform
+After=network.target
+
+[Service]
+Type=simple
+User=mumu-cloud
+Group=mumu-cloud
+WorkingDirectory=/opt/mumu-cloud
+StateDirectory=mumu-cloud
+StateDirectoryMode=0700
+Environment=MUMU_DB=/var/lib/mumu-cloud/mumu.sqlite3
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/mumu-cloud/.venv/bin/python -m mumu_cloud serve --host 127.0.0.1 --port 8000 --insecure-local
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+{
+  "mode": "remote_adb",
+  "server_url": "http://127.0.0.1:8000",
+  "allow_local_http": true,
+  "token": "PASTE_HOST_TOKEN_FROM_CONSOLE",
+  "adb_path": "/opt/mumu-cloud/.tools/adb",
+  "adb_state_dir": "/var/lib/mumu-adb",
+  "remote_host": "10.12.12.25",
+  "remote_instances": [
+    {"id": "win-3", "index": "3", "name": "HONOR Magic5 Pro", "port": 16480}
+  ],
+  "max_parallel": 2
+}
