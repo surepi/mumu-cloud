@@ -15,8 +15,20 @@ const instanceSelect = `
 	    h.token_hash IS NOT NULL AND h.last_seen IS NOT NULL AND h.last_seen>$1 AS online,
 	    CASE WHEN h.token_hash IS NULL OR h.last_seen IS NULL OR h.last_seen<=$1 OR NOT h.discovery_ok
 	         THEN 'unknown' ELSE i.state END AS state,
-	    i.capture_state, EXISTS(SELECT 1 FROM rental_pool p WHERE p.instance_id=i.id) AS pooled
-	FROM instances i JOIN hosts h ON h.id=i.host_id`
+	    i.capture_state, EXISTS(SELECT 1 FROM rental_pool p WHERE p.instance_id=i.id) AS pooled,
+	    COALESCE(($2='admin' OR ($2='tenant' AND h.tenant_power AND i.binding_identity IS NOT NULL))
+	        AND h.power_control AND h.discovery_ok AND h.token_hash IS NOT NULL
+	        AND h.last_seen>$1 AND i.state<>'missing', false),
+	    COALESCE(power.action,''), COALESCE(power.status,''), COALESCE(power.detail,''),
+	    h.input_control AND $2 IN ('admin','tenant')
+	FROM instances i JOIN hosts h ON h.id=i.host_id
+	LEFT JOIN LATERAL (
+	    SELECT action,status,detail FROM instance_power_tasks
+	    WHERE instance_id=i.id AND ($2='admin' OR ($2='tenant' AND EXISTS (
+	        SELECT 1 FROM rentals r WHERE r.id=instance_power_tasks.rental_id AND r.tenant_id=$3
+	        AND r.status='active' AND r.ends_at>statement_timestamp()
+	    ))) ORDER BY requested_at DESC,id DESC LIMIT 1
+	) power ON true`
 
 var scope = instanceScope("$2", "$3")
 
@@ -50,13 +62,19 @@ type instance struct {
 	FrameAt      *float64 `json:"frame_at"`
 	FrameFresh   bool     `json:"frame_fresh"`
 	Pooled       bool     `json:"pooled"`
+	PowerControl bool     `json:"power_control,omitempty"`
+	PowerAction  string   `json:"power_action,omitempty"`
+	PowerStatus  string   `json:"power_status,omitempty"`
+	PowerDetail  string   `json:"power_detail,omitempty"`
+	InputControl bool     `json:"input_control,omitempty"`
 }
 
 func (s *Server) scanInstance(row pgx.Row) (instance, error) {
 	var value instance
 	var seen, hostSeen *time.Time
 	if err := row.Scan(&value.ID, &value.HostID, &value.Name, &value.Index, &seen, &value.HostName, &hostSeen,
-		&value.DiscoveryOK, &value.Online, &value.State, &value.CaptureState, &value.Pooled); err != nil {
+		&value.DiscoveryOK, &value.Online, &value.State, &value.CaptureState, &value.Pooled,
+		&value.PowerControl, &value.PowerAction, &value.PowerStatus, &value.PowerDetail, &value.InputControl); err != nil {
 		return value, err
 	}
 	value.Seen, value.HostSeen = epoch(seen), epoch(hostSeen)
@@ -227,6 +245,9 @@ func (s *Server) openPreview(w http.ResponseWriter, r *http.Request) error {
 	device, err := s.findInstance(r.Context(), user, instance, now)
 	if err != nil {
 		return err
+	}
+	if s.agentUpdating(device.HostID, now) {
+		return fail(409, "Agent 正在更新，请稍后重试")
 	}
 	mode := "frame"
 	if s.run.videoHosts[device.HostID] {

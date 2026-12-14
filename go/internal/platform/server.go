@@ -47,6 +47,9 @@ type Server struct {
 	hashSlots     chan struct{}
 	loginMu       sync.Mutex
 	attempts      map[string][]time.Time
+	wakeTargets   map[string]wakeTarget
+	agentReleases string
+	agentUpdates  map[string]agentUpdate
 }
 
 type apiError struct {
@@ -69,7 +72,8 @@ func New(db *pgxpool.Pool, secureCookies bool) *Server {
 	return &Server{
 		db: db, run: newRuntime(), secureCookies: secureCookies,
 		dummyHash: HashPassword(token()), hashSlots: make(chan struct{}, 3),
-		attempts: make(map[string][]time.Time),
+		attempts:     make(map[string][]time.Time),
+		agentUpdates: make(map[string]agentUpdate),
 	}
 }
 
@@ -93,18 +97,33 @@ func (s *Server) Handler(webRoot string) (http.Handler, error) {
 		"POST /api/v1/instances/{instance}/previews":                s.openPreview,
 		"PUT /api/v1/previews/{preview}":                            s.renewPreview,
 		"DELETE /api/v1/previews/{preview}":                         s.closePreview,
+		"POST /api/v1/previews/{preview}/input":                     s.previewInput,
 		"GET /api/v1/previews/{preview}/frame":                      s.getFrame,
 		"POST /agent/v1/sync":                                       s.syncAgent,
+		"GET /agent/v1/updates/release":                             s.agentRelease,
+		"GET /agent/v1/updates/binary/{version}":                    s.agentReleaseBinary,
+		"GET /agent/v1/updates/status":                              s.agentUpdateStatus,
+		"POST /agent/v1/updates/claim":                              s.claimAgentUpdate,
+		"DELETE /agent/v1/updates/claim/{claim}":                    s.finishAgentUpdate,
+		"POST /agent/v1/power/claim":                                s.claimPower,
+		"PUT /agent/v1/power/{task}":                                s.finishPower,
+		"POST /agent/v1/host-jobs/claim":                            s.claimHostJob,
+		"PUT /agent/v1/host-jobs/{job}":                             s.finishHostJob,
 		"PUT /agent/v1/instances/{instance}/frame":                  s.uploadFrame,
 		"GET /api/v1/admin/rental-pool":                             s.listPool,
 		"POST /api/v1/admin/rental-pool/{instance}/enroll":          s.enrollDevice,
 		"POST /api/v1/admin/rental-pool/{instance}/confirm-cleanup": s.confirmCleanup,
 		"POST /api/v1/admin/rentals":                                s.issueRental,
+		"POST /api/v1/admin/instances/{instance}/power":             s.queuePower,
+		"POST /api/v1/instances/{instance}/power":                   s.queueTenantPower,
 		"PUT /api/v1/admin/rentals/{rental}/ends-at":                s.updateRentalDeadline,
 		"GET /api/v1/rentals":                                       s.listRentals,
 		"POST /api/v1/rentals/{rental}/return":                      s.returnRental,
 		"GET /api/v1/admin/hosts":                                   s.listHosts,
 		"POST /api/v1/admin/hosts":                                  s.createHost,
+		"PUT /api/v1/admin/hosts/{host}/auto-pool":                  s.setHostAutoPool,
+		"POST /api/v1/admin/hosts/{host}/jobs":                      s.queueHostJob,
+		"POST /api/v1/admin/hosts/{host}/wake":                      s.wakeHost,
 		"POST /api/v1/admin/hosts/{host}/rotate":                    s.rotateHost,
 		"DELETE /api/v1/admin/hosts/{host}/token":                   s.revokeHost,
 		"GET /api/v1/admin/users":                                   s.listUsers,
@@ -202,6 +221,18 @@ func (s *Server) Sweep(ctx context.Context) {
 			done()
 			if err != nil && ctx.Err() == nil {
 				slog.Warn("租约到期处理暂时失败", "error", err)
+			}
+			powerCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			err = s.expirePowerTasks(powerCtx)
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				slog.Warn("电源任务超时处理失败", "error", err)
+			}
+			hostCtx, hostCancel := context.WithTimeout(ctx, 3*time.Second)
+			err = s.expireHostJobs(hostCtx)
+			hostCancel()
+			if err != nil && ctx.Err() == nil {
+				slog.Warn("主机任务超时处理失败", "error", err)
 			}
 		}
 	}

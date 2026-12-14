@@ -5,9 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#111926">
   <title>MuMu 云管平台</title>
-  <link rel="stylesheet" href="/assets/site.css?v=video-1">
+  <link rel="stylesheet" href="/assets/site.css?v=control-1">
   <script defer src="/assets/video.js?v=video-1"></script>
-  <script defer src="/assets/site.js?v=video-1"></script>
+  <script defer src="/assets/input.js?v=control-1"></script>
+  <script defer src="/assets/site.js?v=auto-discovery-1"></script>
 </head>
 <body>
   <header class="topbar">
@@ -123,6 +124,20 @@
       <div class="dialog-actions">
         <button class="primary">保存</button>
         <button id="cancelDeadline" class="secondary" type="button">取消</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="provisionDialog" aria-labelledby="provisionHeading">
+    <h2 id="provisionHeading">从模板创建实例</h2>
+    <p id="provisionTarget"></p>
+    <form id="provisionForm" class="stack">
+      <input type="hidden" name="host_id">
+      <input type="hidden" name="replace_instance_id">
+      <label>干净模板<select name="template" required></select></label>
+      <div class="dialog-actions">
+        <button class="primary">提交</button>
+        <button id="cancelProvision" class="secondary" type="button">取消</button>
       </div>
     </form>
   </dialog>

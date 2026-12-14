@@ -24,20 +24,29 @@ import (
 )
 
 type Config struct {
-	Mode            string           `json:"mode"`
-	ServerURL       string           `json:"server_url"`
-	AllowLocalHTTP  bool             `json:"allow_local_http"`
-	Token           string           `json:"token"`
-	ADBPath         string           `json:"adb_path"`
-	ADBStateDir     string           `json:"adb_state_dir"`
-	RemoteHost      string           `json:"remote_host"`
-	RemoteInstances []RemoteInstance `json:"remote_instances"`
-	ManagerPath     string           `json:"manager_path"`
-	ScrcpyServer    string           `json:"scrcpy_server"`
-	LocalInstances  []LocalInstance  `json:"local_instances"`
-	MaxParallel     int              `json:"max_parallel"`
-	MaxWidth        int              `json:"max_width"`
-	JPEGQuality     int              `json:"jpeg_quality"`
+	Mode            string            `json:"mode"`
+	ServerURL       string            `json:"server_url"`
+	AllowLocalHTTP  bool              `json:"allow_local_http"`
+	Token           string            `json:"token"`
+	ADBPath         string            `json:"adb_path"`
+	ADBStateDir     string            `json:"adb_state_dir"`
+	RemoteHost      string            `json:"remote_host"`
+	RemoteInstances []RemoteInstance  `json:"remote_instances"`
+	ManagerPath     string            `json:"manager_path"`
+	ScrcpyServer    string            `json:"scrcpy_server"`
+	LocalInstances  []LocalInstance   `json:"local_instances"`
+	AutoDiscover    bool              `json:"auto_discover"`
+	PowerControl    bool              `json:"power_control"`
+	SyncRentalNames bool              `json:"sync_rental_names"`
+	TenantPower     bool              `json:"tenant_power"`
+	AutoShutdown    bool              `json:"auto_shutdown_on_expiry"`
+	InputControl    bool              `json:"input_control"`
+	MonitorHost     bool              `json:"monitor_host"`
+	HostPower       bool              `json:"host_power_control"`
+	Templates       map[string]string `json:"templates"`
+	MaxParallel     int               `json:"max_parallel"`
+	MaxWidth        int               `json:"max_width"`
+	JPEGQuality     int               `json:"jpeg_quality"`
 }
 
 type RemoteInstance struct {
@@ -48,11 +57,14 @@ type RemoteInstance struct {
 }
 
 type Device struct {
-	ID     string `json:"id"`
-	Index  string `json:"index"`
-	Name   string `json:"name"`
-	State  string `json:"state"`
-	Serial string `json:"serial"`
+	ID              string `json:"id"`
+	Index           string `json:"index"`
+	Name            string `json:"name"`
+	State           string `json:"state"`
+	Serial          string `json:"serial"`
+	localTitle      string
+	bindingIdentity string
+	autoDiscovered  bool
 }
 
 type ADB struct {
@@ -93,7 +105,7 @@ func NewADB(cfg Config) (*ADB, error) {
 			return nil, fmt.Errorf("远程清单有无效或重复的 ID、名称、编号或端口")
 		}
 		serial := netip.AddrPortFrom(address, uint16(row.Port)).String()
-		adb.devicesByConfig = append(adb.devicesByConfig, Device{row.ID, row.Index, name, "unknown", serial})
+		adb.devicesByConfig = append(adb.devicesByConfig, Device{ID: row.ID, Index: row.Index, Name: name, State: "unknown", Serial: serial})
 		ids[row.ID], indices[row.Index], ports[row.Port] = true, true, true
 	}
 	return adb, nil
@@ -129,9 +141,10 @@ func (adb *ADB) Start(ctx context.Context) error {
 	if err := os.MkdirAll(adb.cfg.ADBStateDir, 0700); err != nil {
 		return err
 	}
-	lock, err := lockFile(filepath.Join(adb.cfg.ADBStateDir, "collector.lock"))
+	lockPath := filepath.Join(adb.cfg.ADBStateDir, "collector.lock")
+	lock, err := lockFile(lockPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("打开采集锁 %s: %w", lockPath, err)
 	}
 	adb.lock = lock
 	if adb.cfg.Mode == "local_mumu" {
@@ -208,13 +221,20 @@ func (adb *ADB) command(ctx context.Context, timeout time.Duration, args ...stri
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, adb.cfg.ADBPath, args...)
+	cmd := localCommand(ctx, adb.cfg.ADBPath, args...)
 	cmd.Env = adb.env
 	data, err := cmd.Output()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	if err != nil {
+		var failure *exec.ExitError
+		if errors.As(err, &failure) {
+			detail := []rune(strings.Join(strings.Fields(string(failure.Stderr)), " "))
+			if len(detail) > 0 {
+				return nil, fmt.Errorf("ADB %s 失败: %w (%s)", args[0], err, string(detail[:min(len(detail), 300)]))
+			}
+		}
 		return nil, fmt.Errorf("ADB 命令执行失败: %w", err)
 	}
 	return data, nil
@@ -251,6 +271,13 @@ func (adb *ADB) discover(ctx context.Context, configured []Device) ([]Device, er
 		return configured, nil
 	}
 	states, err := adb.devices(ctx)
+	if err != nil && adb.cfg.Mode == "local_mumu" && ctx.Err() == nil && !errors.Is(err, ErrADBExited) {
+		if _, startErr := adb.command(ctx, 3*time.Second, "start-server"); startErr != nil {
+			return nil, errors.Join(err, startErr)
+		}
+		clear(adb.nextConnect)
+		states, err = adb.devices(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -277,6 +304,9 @@ func (adb *ADB) discover(ctx context.Context, configured []Device) ([]Device, er
 			workers.Add(1)
 			go func() {
 				defer workers.Done()
+				if adb.cfg.Mode == "local_mumu" && states[device.Serial] == "offline" {
+					_, _ = adb.command(ctx, time.Second, "disconnect", device.Serial)
+				}
 				_, _ = adb.command(ctx, 2500*time.Millisecond, "connect", device.Serial)
 			}()
 		}

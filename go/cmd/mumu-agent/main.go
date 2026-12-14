@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"image/jpeg"
 	"log"
+	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -27,9 +29,24 @@ func run() error {
 	discover := flag.Bool("discover", false, "查看实例清单")
 	check := flag.String("check", "", "对指定实例试截一帧")
 	output := flag.String("output", "", "保存试截图的 JPEG 路径")
+	background := flag.Bool("background", false, "后台运行并写入日志")
+	version := flag.Bool("version", false, "打印 Agent 版本")
 	flag.Parse()
+	if *version {
+		fmt.Println(collector.Version)
+		return nil
+	}
 	if *discover && *check != "" || *output != "" && *check == "" {
 		return fmt.Errorf("请分别使用 --discover 或 --check，--output 需要 --check")
+	}
+	if *background {
+		if *discover || *check != "" {
+			return fmt.Errorf("--background 只能用于持续运行")
+		}
+		hideConsole()
+		if err := openBackgroundLog(*config); err != nil {
+			return err
+		}
 	}
 	data, err := os.ReadFile(*config)
 	if err != nil {
@@ -60,7 +77,7 @@ func run() error {
 			}
 			return out.Encode(inventory)
 		}
-		if len(cfg.LocalInstances) == 0 {
+		if len(cfg.LocalInstances) == 0 && !cfg.AutoDiscover && len(cfg.Templates) == 0 && !cfg.MonitorHost && !cfg.HostPower {
 			return fmt.Errorf("请先运行 --discover，再通过 local_instances 绑定实例")
 		}
 		if *output != "" {
@@ -138,4 +155,22 @@ func run() error {
 		return err
 	}
 	return runner.Run(ctx)
+}
+
+func openBackgroundLog(config string) error {
+	dir := filepath.Join(filepath.Dir(config), "logs")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, "agent.stderr.log")
+	if err := os.Rename(path, path+".previous"); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	os.Stderr = file
+	slog.SetDefault(slog.New(slog.NewTextHandler(file, nil)))
+	return nil
 }

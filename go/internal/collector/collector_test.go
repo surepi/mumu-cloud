@@ -56,7 +56,7 @@ func (s fakeSource) Screenshot(_ context.Context, device Device) ([]byte, error)
 }
 
 func TestCollectorDoesNotCaptureWithoutTask(t *testing.T) {
-	source := fakeSource{Device{"win-3", "3", "known", "ready", "10.12.12.25:16480"}, make(chan string, 8)}
+	source := fakeSource{Device{ID: "win-3", Index: "3", Name: "known", State: "ready", Serial: "10.12.12.25:16480"}, make(chan string, 8)}
 	gotUpload := make(chan string, 4)
 	issues := make(chan bool, 4)
 	mux := http.NewServeMux()

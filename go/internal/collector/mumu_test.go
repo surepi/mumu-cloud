@@ -1,6 +1,61 @@
 package collector
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+
+	"mumu-cloud/internal/hostops"
+)
+
+func TestMuMuDiscoveryPreservesBindingsAndSeparatesRecreatedInstances(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{
+		Mode: "local_mumu", ADBPath: filepath.Join(dir, "adb"), ManagerPath: filepath.Join(dir, "manager"),
+		ADBStateDir: dir, AutoDiscover: true,
+		LocalInstances: []LocalInstance{{ID: "win-0", Index: "0", CreatedTimestamp: "100"}},
+	}
+	m, err := NewMuMu(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := []MuMuInstance{
+		{Index: "0", CreatedTimestamp: "100", Name: "Existing", State: "ready"},
+		{Index: "6", CreatedTimestamp: "600", Name: "New", State: "stopped"},
+	}
+	if onlyBound := m.inventoryDevices(items, false); len(onlyBound) != 1 || onlyBound[0].ID != "win-0" {
+		t.Fatalf("registered a new instance while discovery was paused: %+v", onlyBound)
+	}
+	autoID := hostops.DiscoveredID("6", "600")
+	found := m.inventoryDevices(items, true)
+	if len(found) != 2 || found[0].ID != autoID || !found[0].autoDiscovered || found[1].ID != "win-0" || found[1].autoDiscovered {
+		t.Fatalf("wrong instance bindings: %+v", found)
+	}
+	if binding, ok := m.lookupBinding(autoID); !ok || binding.CreatedTimestamp != "600" {
+		t.Fatalf("new instance is not usable by the agent: %+v", binding)
+	}
+	if duringImport := m.inventoryDevices(items, false); len(duringImport) != 2 || duringImport[0].ID != autoID {
+		t.Fatalf("lost an existing instance during template import: %+v", duringImport)
+	}
+	restarted, err := NewMuMu(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterRestart := restarted.inventoryDevices(items, true); len(afterRestart) != 2 || afterRestart[0].ID != autoID {
+		t.Fatalf("restart changed instance identity: %+v", afterRestart)
+	}
+	items[0].CreatedTimestamp = "101"
+	items[1].CreatedTimestamp = "601"
+	found = m.inventoryDevices(items, true)
+	if len(found) != 2 || found[0].ID != hostops.DiscoveredID("0", "101") || found[1].ID != hostops.DiscoveredID("6", "601") {
+		t.Fatalf("recreated instances used old IDs: %+v", found)
+	}
+	if _, ok := m.lookupBinding(autoID); ok {
+		t.Fatal("the deleted 6 remains addressable")
+	}
+	if binding, _ := m.lookupBinding("win-0"); binding.CreatedTimestamp != "100" {
+		t.Fatalf("the original explicit binding was overwritten: %+v", binding)
+	}
+}
 
 func TestMuMuInfoRequiresVerifiedLocalEndpoint(t *testing.T) {
 	raw := []byte(`{

@@ -9,6 +9,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"mumu-cloud/internal/hostops"
 )
 
 func audit(ctx context.Context, tx pgx.Tx, actor user, action, target string) error {
@@ -33,21 +35,30 @@ func (s *Server) adminWrite(r *http.Request, change func(pgx.Tx, user) error, co
 }
 
 type host struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	LastSeen    *float64 `json:"last_seen"`
-	DiscoveryOK bool     `json:"discovery_ok"`
-	Version     *string  `json:"version"`
-	Enabled     bool     `json:"enabled"`
-	Online      bool     `json:"online"`
+	ID          string       `json:"id"`
+	Name        string       `json:"name"`
+	LastSeen    *float64     `json:"last_seen"`
+	DiscoveryOK bool         `json:"discovery_ok"`
+	Version     *string      `json:"version"`
+	Enabled     bool         `json:"enabled"`
+	Online      bool         `json:"online"`
+	AutoPool    bool         `json:"auto_pool"`
+	Ops         hostops.Info `json:"ops"`
+	JobKind     string       `json:"job_kind,omitempty"`
+	JobStatus   string       `json:"job_status,omitempty"`
+	JobDetail   string       `json:"job_detail,omitempty"`
+	Wake        bool         `json:"wake,omitempty"`
 }
 
 func (s *Server) listHosts(w http.ResponseWriter, r *http.Request) error {
 	if _, err := s.identify(r, false, true); err != nil {
 		return err
 	}
-	rows, err := s.db.Query(r.Context(), `SELECT id,name,last_seen,discovery_ok,version,token_hash IS NOT NULL,
-		token_hash IS NOT NULL AND last_seen IS NOT NULL AND last_seen>$1 FROM hosts ORDER BY name,id`, time.Now().Add(-hostTTL))
+	rows, err := s.db.Query(r.Context(), `SELECT h.id,h.name,h.last_seen,h.discovery_ok,h.version,h.token_hash IS NOT NULL,
+		h.token_hash IS NOT NULL AND h.last_seen IS NOT NULL AND h.last_seen>$1,h.auto_pool,h.agent_info,
+		COALESCE(j.kind,''),COALESCE(j.status,''),COALESCE(j.detail,'')
+		FROM hosts h LEFT JOIN LATERAL (SELECT kind,status,detail FROM host_jobs WHERE host_id=h.id
+		ORDER BY requested_at DESC,id DESC LIMIT 1) j ON true ORDER BY h.name,h.id`, time.Now().Add(-hostTTL))
 	if err != nil {
 		return err
 	}
@@ -56,16 +67,49 @@ func (s *Server) listHosts(w http.ResponseWriter, r *http.Request) error {
 	for rows.Next() {
 		var h host
 		var last *time.Time
-		if err := rows.Scan(&h.ID, &h.Name, &last, &h.DiscoveryOK, &h.Version, &h.Enabled, &h.Online); err != nil {
+		if err := rows.Scan(&h.ID, &h.Name, &last, &h.DiscoveryOK, &h.Version, &h.Enabled, &h.Online, &h.AutoPool,
+			&h.Ops, &h.JobKind, &h.JobStatus, &h.JobDetail); err != nil {
 			return err
 		}
 		h.LastSeen = epoch(last)
+		_, h.Wake = s.wakeTargets[h.ID]
 		result = append(result, h)
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
 	writeJSON(w, 200, result)
+	return nil
+}
+
+func (s *Server) setHostAutoPool(w http.ResponseWriter, r *http.Request) error {
+	var body struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := readJSON(w, r, 4096, &body); err != nil {
+		return err
+	}
+	if body.Enabled == nil {
+		return fail(422, "请选择是否开启自动入池")
+	}
+	ctx, key := r.Context(), r.PathValue("host")
+	if err := s.adminWrite(r, func(tx pgx.Tx, actor user) error {
+		result, err := tx.Exec(ctx, `UPDATE hosts SET auto_pool=$2 WHERE id=$1`, key, *body.Enabled)
+		if err != nil {
+			return err
+		}
+		if result.RowsAffected() != 1 {
+			return fail(404, "")
+		}
+		action := "host.auto_pool.disabled"
+		if *body.Enabled {
+			action = "host.auto_pool.enabled"
+		}
+		return audit(ctx, tx, actor, action, key)
+	}, nil); err != nil {
+		return err
+	}
+	w.WriteHeader(204)
 	return nil
 }
 

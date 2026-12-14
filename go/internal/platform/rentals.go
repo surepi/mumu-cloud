@@ -22,19 +22,22 @@ type rental struct {
 }
 
 type poolDevice struct {
-	ID       string     `json:"id"`
-	Name     string     `json:"name"`
-	Index    string     `json:"vm_index"`
-	Host     string     `json:"host_name"`
-	State    string     `json:"state"`
-	Ready    bool       `json:"ready"`
-	RentalID *string    `json:"rental_id"`
-	Tenant   *string    `json:"tenant"`
-	EndsAt   *time.Time `json:"ends_at"`
+	ID             string     `json:"id"`
+	Name           string     `json:"name"`
+	Index          string     `json:"vm_index"`
+	Host           string     `json:"host_name"`
+	HostID         string     `json:"host_id"`
+	State          string     `json:"state"`
+	Ready          bool       `json:"ready"`
+	AutoDiscovered bool       `json:"auto_discovered,omitempty"`
+	RentalID       *string    `json:"rental_id"`
+	Tenant         *string    `json:"tenant"`
+	EndsAt         *time.Time `json:"ends_at"`
 }
 
 func readySQL(cutoff string) string {
-	return `COALESCE(i.state='ready' AND h.discovery_ok AND h.token_hash IS NOT NULL AND h.last_seen>` + cutoff + `,false)`
+	return `COALESCE(i.state='ready' AND h.discovery_ok AND h.token_hash IS NOT NULL AND h.last_seen>` + cutoff + `
+		AND (h.maintenance_until IS NULL OR h.maintenance_until<=clock_timestamp()),false)`
 }
 
 func (s *Server) listPool(w http.ResponseWriter, r *http.Request) error {
@@ -42,11 +45,12 @@ func (s *Server) listPool(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	rows, err := s.db.Query(r.Context(), `
-		SELECT i.id,i.name,i.vm_index,h.name,COALESCE(p.state,'unlisted'),`+readySQL("$1")+`,r.id,u.username,r.ends_at
+		SELECT i.id,i.name,i.vm_index,h.name,h.id,COALESCE(p.state,'unlisted'),`+readySQL("$1")+`,i.auto_discovered,r.id,u.username,r.ends_at
 		FROM instances i JOIN hosts h ON h.id=i.host_id
 		LEFT JOIN rental_pool p ON p.instance_id=i.id
 		LEFT JOIN rentals r ON r.instance_id=p.instance_id AND r.status='active'
 		LEFT JOIN users u ON u.id=r.tenant_id
+		WHERE p.instance_id IS NOT NULL OR NOT i.auto_discovered OR i.state<>'missing'
 		ORDER BY h.name,h.id,CASE WHEN i.vm_index ~ '^[0-9]+$' THEN i.vm_index::numeric END,i.vm_index,i.id`,
 		time.Now().Add(-hostTTL))
 	if err != nil {
@@ -56,8 +60,8 @@ func (s *Server) listPool(w http.ResponseWriter, r *http.Request) error {
 	result := []poolDevice{}
 	for rows.Next() {
 		var device poolDevice
-		if err := rows.Scan(&device.ID, &device.Name, &device.Index, &device.Host, &device.State, &device.Ready,
-			&device.RentalID, &device.Tenant, &device.EndsAt); err != nil {
+		if err := rows.Scan(&device.ID, &device.Name, &device.Index, &device.Host, &device.HostID, &device.State, &device.Ready,
+			&device.AutoDiscovered, &device.RentalID, &device.Tenant, &device.EndsAt); err != nil {
 			return err
 		}
 		result = append(result, device)
@@ -131,6 +135,15 @@ func (s *Server) confirmCleanup(w http.ResponseWriter, r *http.Request) error {
 		}
 		if !ready {
 			return fail(409, "主机或 ADB 实例暂不可用")
+		}
+		var running bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM instance_power_tasks
+			WHERE instance_id=$1 AND status='running') OR EXISTS (SELECT 1 FROM host_jobs
+			WHERE replacing_id=$1 AND status IN ('queued','running'))`, key).Scan(&running); err != nil {
+			return err
+		}
+		if running {
+			return fail(409, "等待实例电源或重建操作结束后再回池")
 		}
 		if _, err := tx.Exec(ctx, `UPDATE rental_pool SET state='available',updated_at=statement_timestamp() WHERE instance_id=$1`, key); err != nil {
 			return err
@@ -324,8 +337,10 @@ func (s *Server) returnRental(w http.ResponseWriter, r *http.Request) error {
 		if actor.Role == "admin" {
 			status = "terminated"
 		}
-		err = tx.QueryRow(ctx, `UPDATE rentals SET status=CASE WHEN ends_at<=statement_timestamp() THEN 'expired' ELSE $2 END,
-			closed_at=statement_timestamp() WHERE id=$1 AND status='active' RETURNING status`, key, status).Scan(&status)
+		err = tx.QueryRow(ctx, `UPDATE rentals r SET status=CASE WHEN ends_at<=statement_timestamp() THEN 'expired' ELSE $2 END,
+			shutdown_identity=CASE WHEN ends_at<=statement_timestamp() THEN (
+				SELECT i.binding_identity FROM instances i JOIN hosts h ON h.id=i.host_id WHERE i.id=r.instance_id AND h.auto_shutdown
+			) END,closed_at=statement_timestamp() WHERE id=$1 AND status='active' RETURNING status`, key, status).Scan(&status)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -357,7 +372,9 @@ func (s *Server) expireRentals(ctx context.Context) error {
 			WHERE r.status='active' AND r.ends_at<=statement_timestamp()
 			ORDER BY p.instance_id FOR UPDATE OF p SKIP LOCKED
 		), ended AS (
-			UPDATE rentals r SET status='expired',closed_at=statement_timestamp()
+			UPDATE rentals r SET status='expired',closed_at=statement_timestamp(),shutdown_identity=(
+				SELECT i.binding_identity FROM instances i JOIN hosts h ON h.id=i.host_id WHERE i.id=r.instance_id AND h.auto_shutdown
+			)
 			FROM due WHERE r.id=due.id AND r.status='active' RETURNING r.id,r.instance_id
 		), reclaim AS (
 			UPDATE rental_pool p SET state='cleaning',updated_at=statement_timestamp()

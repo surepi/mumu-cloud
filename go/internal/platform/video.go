@@ -15,6 +15,7 @@ type videoRelay struct {
 	replay      [][]byte
 	replayBytes int
 	subscribers map[string]chan []byte
+	inputs      chan previewInput
 }
 
 func (r *videoRelay) remove(key string) {
@@ -108,6 +109,9 @@ func (s *Server) uploadVideo(w http.ResponseWriter, r *http.Request) error {
 			}
 		}
 	}()
+	if capture.video.inputs != nil {
+		go s.sendPreviewInputs(ctx, conn, capture)
+	}
 	for {
 		kind, packet, err := conn.Read(ctx)
 		if err != nil || kind != websocket.MessageBinary || !video.Valid(packet) {

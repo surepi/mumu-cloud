@@ -20,10 +20,14 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"mumu-cloud/internal/hostops"
+	"mumu-cloud/internal/rentalname"
+	"mumu-cloud/internal/video"
 )
 
 const interval = 5 * time.Second
-const version = "go-0.1.0"
+const Version = "go-0.6.0"
 
 var credential = regexp.MustCompile(`^[A-Za-z0-9_-]{32,100}$`)
 var ErrRevoked = errors.New("主机凭据已撤销或无效")
@@ -38,6 +42,10 @@ type videoSource interface {
 	StreamVideo(context.Context, Device, func([]byte) error) error
 }
 
+type interactiveVideoSource interface {
+	StreamInteractive(context.Context, Device, func([]byte) error, <-chan video.Input) error
+}
+
 type activeCapture struct {
 	task, serial string
 	cancel       context.CancelFunc
@@ -50,11 +58,12 @@ type transport struct {
 }
 
 type deviceReport struct {
-	ID      string `json:"local_id"`
-	Name    string `json:"name"`
-	Index   string `json:"vm_index"`
-	State   string `json:"state"`
-	Capture string `json:"capture_state"`
+	ID             string `json:"local_id"`
+	Name           string `json:"name"`
+	Index          string `json:"vm_index"`
+	State          string `json:"state"`
+	Capture        string `json:"capture_state"`
+	AutoDiscovered bool   `json:"auto_discovered,omitempty"`
 }
 
 type assignment struct {
@@ -73,16 +82,24 @@ type photoTask struct {
 }
 
 type Runner struct {
-	source    Source
-	video     videoSource
-	transport transport
-	parallel  int
-	runID     string
-	mu        sync.Mutex
-	devices   map[string]Device
-	tasks     map[string]*photoTask
-	active    map[string]activeCapture
-	workers   sync.WaitGroup
+	source            Source
+	video             videoSource
+	interactive       interactiveVideoSource
+	hostOps           hostOperator
+	runHostOperations bool
+	power             powerSource
+	tenantPower       bool
+	autoShutdown      bool
+	mumuNames         rentalNameSource
+	nameUpdates       chan rentalNameBatch
+	transport         transport
+	parallel          int
+	runID             string
+	mu                sync.Mutex
+	devices           map[string]Device
+	tasks             map[string]*photoTask
+	active            map[string]activeCapture
+	workers           sync.WaitGroup
 }
 
 func NewRunner(cfg Config, source Source) (*Runner, error) {
@@ -98,6 +115,43 @@ func NewRunner(cfg Config, source Source) (*Runner, error) {
 		return nil, fmt.Errorf("请配置有效的主机令牌")
 	}
 	video, _ := source.(videoSource)
+	var ops hostOperator
+	if cfg.MonitorHost || cfg.HostPower || len(cfg.Templates) > 0 {
+		var supported bool
+		ops, supported = source.(hostOperator)
+		if !supported {
+			return nil, fmt.Errorf("主机采样、整机电源和模板需要 Windows 本机 MuMu 模式")
+		}
+	}
+	var interactive interactiveVideoSource
+	if cfg.InputControl {
+		var supported bool
+		interactive, supported = source.(interactiveVideoSource)
+		if !supported {
+			return nil, fmt.Errorf("input_control 需要 Windows 本机 MuMu 视频模式")
+		}
+	}
+	var power powerSource
+	if cfg.PowerControl {
+		var supported bool
+		power, supported = source.(powerSource)
+		if !supported {
+			return nil, fmt.Errorf("power_control 需要 Windows 本机 MuMu 模式")
+		}
+	}
+	if (cfg.TenantPower || cfg.AutoShutdown) && power == nil {
+		return nil, fmt.Errorf("tenant_power 和 auto_shutdown_on_expiry 需要启用 power_control")
+	}
+	var names rentalNameSource
+	var nameUpdates chan rentalNameBatch
+	if cfg.SyncRentalNames {
+		var supported bool
+		names, supported = source.(rentalNameSource)
+		if !supported {
+			return nil, fmt.Errorf("sync_rental_names 需要 Windows 本机 MuMu 模式")
+		}
+		nameUpdates = make(chan rentalNameBatch, 1)
+	}
 	if cfg.MaxParallel == 0 {
 		cfg.MaxParallel = 2
 		if video != nil {
@@ -113,8 +167,11 @@ func NewRunner(cfg Config, source Source) (*Runner, error) {
 	}
 	client := &http.Client{Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return &Runner{
-		source: source, video: video, transport: transport{base.String(), cfg.Token, client},
-		parallel: cfg.MaxParallel, runID: hex.EncodeToString(value[:]),
+		source: source, video: video, interactive: interactive, hostOps: ops, runHostOperations: cfg.HostPower || len(cfg.Templates) > 0,
+		power: power, mumuNames: names, nameUpdates: nameUpdates,
+		tenantPower: cfg.TenantPower, autoShutdown: cfg.AutoShutdown,
+		transport: transport{base.String(), cfg.Token, client},
+		parallel:  cfg.MaxParallel, runID: hex.EncodeToString(value[:]),
 		devices: map[string]Device{}, tasks: map[string]*photoTask{}, active: map[string]activeCapture{},
 	}, nil
 }
@@ -157,20 +214,37 @@ func (r *Runner) sync(ctx context.Context) error {
 	r.mu.Lock()
 	r.devices = make(map[string]Device, len(found))
 	var reports []deviceReport
+	bindings := make(map[string]string, len(found))
 	if err == nil {
 		reports = make([]deviceReport, 0, len(found))
 		for _, device := range found {
 			r.devices[device.ID] = device
+			if device.bindingIdentity != "" {
+				bindings[device.ID] = device.bindingIdentity
+			}
 			capture := "idle"
 			if task := r.tasks[device.ID]; task != nil {
 				capture = task.status
 			}
-			reports = append(reports, deviceReport{device.ID, device.Name, device.Index, device.State, capture})
+			reports = append(reports, deviceReport{
+				ID: device.ID, Name: device.Name, Index: device.Index, State: device.State,
+				Capture: capture, AutoDiscovered: device.autoDiscovered,
+			})
 		}
 	}
 	r.mu.Unlock()
 
-	payload, err := json.Marshal(map[string]any{"run_id": r.runID, "version": version, "instances": reports, "video": r.video != nil})
+	var hostInfo hostops.Info
+	if r.hostOps != nil {
+		hostInfo = r.hostOps.hostInfo()
+	}
+	payload, err := json.Marshal(map[string]any{
+		"run_id": r.runID, "version": Version, "instances": reports, "video": r.video != nil, "power_control": r.power != nil,
+		"sync_rental_names": r.mumuNames != nil,
+		"tenant_power":      r.tenantPower, "auto_shutdown": r.autoShutdown, "bindings": bindings,
+		"input_control": r.interactive != nil,
+		"host_ops":      hostInfo,
+	})
 	if err != nil {
 		return err
 	}
@@ -180,10 +254,14 @@ func (r *Runner) sync(ctx context.Context) error {
 		return err
 	}
 	var result struct {
-		Tasks []assignment `json:"tasks"`
+		Tasks       []assignment       `json:"tasks"`
+		RentalNames []rentalname.Label `json:"rental_names"`
 	}
 	if err := json.Unmarshal(raw, &result); err != nil {
 		return err
+	}
+	if r.mumuNames != nil {
+		r.queueRentalNames(found, result.RentalNames, start.Add(12*time.Second))
 	}
 
 	r.mu.Lock()
@@ -289,9 +367,8 @@ func (r *Runner) stream(ctx context.Context, device Device, taskID string) error
 		return err
 	}
 	defer conn.CloseNow()
-	ctx = conn.CloseRead(ctx)
 	first := true
-	return r.video.StreamVideo(ctx, device, func(packet []byte) error {
+	send := func(packet []byte) error {
 		write, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		if err := conn.Write(write, websocket.MessageBinary, packet); err != nil {
@@ -306,7 +383,32 @@ func (r *Runner) stream(ctx context.Context, device Device, taskID string) error
 			r.mu.Unlock()
 		}
 		return nil
-	})
+	}
+	if r.interactive == nil {
+		ctx = conn.CloseRead(ctx)
+		return r.video.StreamVideo(ctx, device, send)
+	}
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	inputs := make(chan video.Input, 1)
+	conn.SetReadLimit(4096)
+	go func() {
+		defer stop()
+		for {
+			kind, raw, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var event video.Input
+			if kind == websocket.MessageText && json.Unmarshal(raw, &event) == nil && event.Valid() {
+				select {
+				case inputs <- event:
+				default:
+				}
+			}
+		}
+	}()
+	return r.interactive.StreamInteractive(ctx, device, send, inputs)
 }
 
 func (r *Runner) capture(ctx context.Context, device Device, taskID string, sequence int64) error {
@@ -352,6 +454,27 @@ func (r *Runner) finish(result outcome) {
 func (r *Runner) Run(parent context.Context) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer func() { cancel(); r.workers.Wait() }()
+	if r.power != nil {
+		r.workers.Add(1)
+		go func() {
+			defer r.workers.Done()
+			r.runPower(ctx)
+		}()
+	}
+	if r.runHostOperations {
+		r.workers.Add(1)
+		go func() {
+			defer r.workers.Done()
+			r.runHostJobs(ctx)
+		}()
+	}
+	if r.mumuNames != nil {
+		r.workers.Add(1)
+		go func() {
+			defer r.workers.Done()
+			r.runRentalNames(ctx)
+		}()
+	}
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	heartbeat := make(chan error, 1)

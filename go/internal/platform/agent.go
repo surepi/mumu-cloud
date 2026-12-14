@@ -3,34 +3,48 @@ package platform
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"image/jpeg"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"mumu-cloud/internal/hostops"
 )
 
 type reportedInstance struct {
-	Local   string `json:"local_id"`
-	Name    string `json:"name"`
-	Index   string `json:"vm_index"`
-	State   string `json:"state"`
-	Capture string `json:"capture_state"`
+	Local          string `json:"local_id"`
+	Name           string `json:"name"`
+	Index          string `json:"vm_index"`
+	State          string `json:"state"`
+	Capture        string `json:"capture_state"`
+	AutoDiscovered bool   `json:"auto_discovered,omitempty"`
 }
 type report struct {
-	RunID     string             `json:"run_id"`
-	Version   string             `json:"version"`
-	Instances []reportedInstance `json:"instances"`
-	Video     bool               `json:"video"`
+	RunID        string             `json:"run_id"`
+	Version      string             `json:"version"`
+	Instances    []reportedInstance `json:"instances"`
+	Video        bool               `json:"video"`
+	Power        bool               `json:"power_control"`
+	RentalNames  bool               `json:"sync_rental_names"`
+	TenantPower  bool               `json:"tenant_power"`
+	AutoShutdown bool               `json:"auto_shutdown"`
+	Bindings     map[string]string  `json:"bindings"`
+	Input        bool               `json:"input_control"`
+	Ops          hostops.Info       `json:"host_ops"`
 }
 type hostIdentity struct {
 	ID          string
 	Seen        *time.Time
 	DiscoveryOK bool
 	RunID       *string
+	Version     *string
+	Power       bool
 }
 
 func (s *Server) authenticateHost(ctx context.Context, authorization string) (hostIdentity, error) {
@@ -39,8 +53,8 @@ func (s *Server) authenticateHost(ctx context.Context, authorization string) (ho
 	if !ok || !tokenPattern.MatchString(value) {
 		return host, fail(401, "主机凭据无效")
 	}
-	err := s.db.QueryRow(ctx, `SELECT id,last_seen,discovery_ok,run_id FROM hosts WHERE token_hash=$1`, digest(value)).
-		Scan(&host.ID, &host.Seen, &host.DiscoveryOK, &host.RunID)
+	err := s.db.QueryRow(ctx, `SELECT id,last_seen,discovery_ok,run_id,power_control,version FROM hosts WHERE token_hash=$1`, digest(value)).
+		Scan(&host.ID, &host.Seen, &host.DiscoveryOK, &host.RunID, &host.Power, &host.Version)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return host, fail(401, "主机凭据无效")
 	}
@@ -59,10 +73,21 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 	if !runIDPattern.MatchString(body.RunID) || !short(body.Version, 64) {
 		return fail(422, "主机上报参数无效")
 	}
+	info, err := encodeHostInfo(body.Ops)
+	if err != nil {
+		return err
+	}
 	keys := make(map[string]bool, len(body.Instances))
 	for index, item := range body.Instances {
 		if !short(item.Local, 128) || !localID.MatchString(item.Local) || !short(item.Name, 160) || !short(item.Index, 32) || keys[item.Local] {
 			return fail(422, "实例信息无效或重复")
+		}
+		if item.AutoDiscovered {
+			stamp := body.Bindings[item.Local]
+			if stamp == "" || strings.Trim(item.Index, "0123456789") != "" ||
+				(len(item.Index) > 1 && item.Index[0] == '0') || item.Local != hostops.DiscoveredID(item.Index, stamp) {
+				return fail(422, "自动发现实例标识无效")
+			}
 		}
 		switch item.State {
 		case "ready", "starting", "stopped", "unknown":
@@ -78,6 +103,12 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 		}
 		keys[item.Local] = true
 	}
+	for local, identity := range body.Bindings {
+		stamp, err := strconv.ParseInt(identity, 10, 64)
+		if !keys[local] || err != nil || stamp <= 0 || strconv.FormatInt(stamp, 10) != identity {
+			return fail(422, "实例创建时间无效")
+		}
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -90,6 +121,7 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 	reset := !online || host.RunID == nil || *host.RunID != body.RunID
 	type existing struct{ local, key string }
 	var old []existing
+	var enrolled []string
 	ready := make(map[string]bool)
 	ids := make(map[string]string)
 	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
@@ -109,27 +141,41 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE hosts SET last_seen=$1,discovery_ok=$2,version=$3,run_id=$4 WHERE id=$5`,
-			now, body.Instances != nil, body.Version, body.RunID, host.ID); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE hosts SET last_seen=$1,discovery_ok=$2,version=$3,run_id=$4,power_control=$5,
+			tenant_power=$6,auto_shutdown=$7,input_control=$8,agent_info=$9::jsonb WHERE id=$10`,
+			now, body.Instances != nil, body.Version, body.RunID, body.Power, body.Power && body.TenantPower, body.Power && body.AutoShutdown,
+			body.Video && body.Input, info, host.ID); err != nil {
 			return err
 		}
 		if body.Instances == nil {
 			return nil
 		}
+		var readyDiscovered []string
 		for _, item := range body.Instances {
 			key := ids[item.Local]
 			if key == "" {
 				key = id()
 				ids[item.Local] = key
 			}
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO instances(id,host_id,local_id,name,vm_index,state,capture_state,last_seen) VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+			result, err := tx.Exec(ctx, `
+				INSERT INTO instances(id,host_id,local_id,name,vm_index,state,capture_state,last_seen,binding_identity,auto_discovered)
+				VALUES($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,''),$10)
 				ON CONFLICT(host_id,local_id) DO UPDATE SET name=excluded.name,vm_index=excluded.vm_index,
-				state=excluded.state,capture_state=excluded.capture_state,last_seen=excluded.last_seen`,
-				key, host.ID, item.Local, item.Name, item.Index, item.State, item.Capture, now); err != nil {
+				state=excluded.state,capture_state=excluded.capture_state,last_seen=excluded.last_seen,
+				binding_identity=excluded.binding_identity,auto_discovered=instances.auto_discovered OR excluded.auto_discovered
+				WHERE NOT (instances.auto_discovered OR excluded.auto_discovered)
+				OR (instances.vm_index=excluded.vm_index AND instances.binding_identity=excluded.binding_identity)`,
+				key, host.ID, item.Local, item.Name, item.Index, item.State, item.Capture, now, body.Bindings[item.Local], item.AutoDiscovered)
+			if err != nil {
 				return err
 			}
+			if result.RowsAffected() != 1 {
+				return fail(409, "自动发现实例与已有绑定冲突")
+			}
 			ready[item.Local] = item.State == "ready"
+			if item.AutoDiscovered && ready[item.Local] {
+				readyDiscovered = append(readyDiscovered, key)
+			}
 		}
 		for _, item := range old {
 			if !keys[item.local] {
@@ -138,12 +184,32 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 				}
 			}
 		}
-		return nil
+		if len(readyDiscovered) == 0 {
+			return nil
+		}
+		rows, err = tx.Query(ctx, `
+			WITH added AS (
+				INSERT INTO rental_pool(instance_id,state)
+				SELECT i.id,'available' FROM instances i JOIN hosts h ON h.id=i.host_id
+				WHERE h.id=$1 AND h.auto_pool AND i.id=ANY($2::text[]) AND `+readySQL("$3")+`
+				ON CONFLICT DO NOTHING RETURNING instance_id
+			)
+			INSERT INTO audit(occurred,actor,action,target)
+			SELECT clock_timestamp(),'host:' || $1,'pool.auto_enrolled',instance_id FROM added
+			RETURNING target`, host.ID, readyDiscovered, now.Add(-hostTTL))
+		if err != nil {
+			return err
+		}
+		enrolled, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		return err
 	}); err != nil {
 		return err
 	}
 
 	s.run.prune(now)
+	for _, device := range enrolled {
+		s.endInstancePreviews(device)
+	}
 	modeChanged := s.run.videoHosts[host.ID] != body.Video
 	if body.Video {
 		s.run.videoHosts[host.ID] = true
@@ -151,7 +217,9 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 		delete(s.run.videoHosts, host.ID)
 	}
 	for _, item := range old {
-		if reset || modeChanged || !ready[item.local] {
+		capture := s.run.captures[item.key]
+		inputChanged := capture != nil && capture.video != nil && (capture.video.inputs != nil) != body.Input
+		if reset || modeChanged || inputChanged || !ready[item.local] {
 			delete(s.run.captures, item.key)
 		}
 	}
@@ -164,12 +232,44 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 			capture := s.run.captures[ids[item.Local]]
 			if body.Video && capture.video == nil {
 				capture.video = &videoRelay{subscribers: make(map[string]chan []byte)}
+				if body.Input {
+					capture.video.inputs = make(chan previewInput, 8)
+				}
 			}
 			tasks = append(tasks, result)
 		}
 	}
-	writeJSON(w, 200, map[string]any{"tasks": tasks})
+	response := map[string]any{"tasks": tasks}
+	if body.RentalNames && body.Instances != nil {
+		labels, err := s.rentalNames(ctx, host.ID, now)
+		if err != nil {
+			slog.Warn("读取实例租约名称失败", "error", err)
+		} else {
+			response["rental_names"] = labels
+		}
+	}
+	writeJSON(w, 200, response)
 	return nil
+}
+
+func encodeHostInfo(info hostops.Info) ([]byte, error) {
+	if len(info.Templates) > 32 {
+		return nil, fail(422, "模板数量超限")
+	}
+	seen := make(map[string]bool, len(info.Templates))
+	for _, template := range info.Templates {
+		if !short(template, 128) || !localID.MatchString(template) || seen[template] {
+			return nil, fail(422, "模板别名无效")
+		}
+		seen[template] = true
+	}
+	if metric := info.Metrics; metric != nil {
+		if (metric.CPU != nil && (*metric.CPU < 0 || *metric.CPU > 100)) ||
+			metric.MemoryUsed > metric.MemoryTotal || metric.DiskUsed > metric.DiskTotal {
+			return nil, fail(422, "主机资源数据无效")
+		}
+	}
+	return json.Marshal(info)
 }
 
 func (s *Server) uploadCapture(ctx context.Context, auth, local, task string, now time.Time) (*capture, error) {

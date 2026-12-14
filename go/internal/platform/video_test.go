@@ -85,7 +85,7 @@ func TestVideoWebSocketRelayAndRevocation(t *testing.T) {
 	account := decode[map[string]string](t, admin.request(t, "POST", "/api/v1/admin/users",
 		map[string]string{"username": "viewer", "password": password, "role": "viewer"}, nil, 201))
 	viewer.login(t, "viewer", password)
-	report := report{RunID: id(), Version: "test", Video: true, Instances: []reportedInstance{
+	report := report{RunID: id(), Version: "test", Video: true, Input: true, Instances: []reportedInstance{
 		{Local: "vm", Name: "pilot", Index: "3", State: "ready"},
 	}}
 	sync := func() []assignment {
@@ -136,6 +136,19 @@ func TestVideoWebSocketRelayAndRevocation(t *testing.T) {
 			t.Fatalf("unexpected video message: %v %v %v", kind, got, err)
 		}
 	}
+	input := video.Input{Kind: "tap", Width: 64, Height: 64, X: 5, Y: 8}
+	viewer.request(t, "POST", a+"/input", input, nil, 403)
+	adminPreview := decode[map[string]string](t, admin.request(t, "POST", "/api/v1/instances/"+device+"/previews", nil, nil, 201))
+	controlPath := "/api/v1/previews/" + adminPreview["id"]
+	control := dial(controlPath+"/video", admin.client, browserHeader)
+	defer control.CloseNow()
+	admin.request(t, "POST", controlPath+"/input", input, nil, 204)
+	typ, command, err := publisher.Read(ctx)
+	if err != nil || typ != websocket.MessageText || decode[video.Input](t, command) != input {
+		t.Fatalf("unexpected control message: %v %v %v", typ, command, err)
+	}
+	admin.request(t, "DELETE", controlPath, nil, nil, 204)
+	admin.request(t, "POST", controlPath+"/input", input, nil, 404)
 	viewer.request(t, "DELETE", a, nil, nil, 204)
 	if result := sync(); len(result) != 1 || result[0].ID != assigned[0].ID {
 		t.Fatal("closing first viewer reset the shared stream")

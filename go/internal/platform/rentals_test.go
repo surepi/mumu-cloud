@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"mumu-cloud/internal/rentalname"
 )
 
 type rentalListing struct {
@@ -67,6 +69,26 @@ func TestRentalLifecycle(t *testing.T) {
 			Tasks []assignment `json:"tasks"`
 		}](t, data).Tasks
 	}
+	assertName := func(state string) rentalname.Label {
+		t.Helper()
+		optedIn := report
+		optedIn.RentalNames = true
+		data := agent.request(t, "POST", "/agent/v1/sync", optedIn, nil, 200)
+		result := decode[struct {
+			Names []rentalname.Label `json:"rental_names"`
+		}](t, data)
+		for _, label := range result.Names {
+			if label.LocalID != "sandbox" {
+				continue
+			}
+			if label.State != state {
+				t.Fatalf("expected rental name %q, got %+v", state, label)
+			}
+			return label
+		}
+		t.Fatal("missing rental name for bound instance")
+		return rentalname.Label{}
+	}
 	list := func(account *tester) rentalListing {
 		return decode[rentalListing](t, account.request(t, "GET", "/api/v1/instances", nil, nil, 200))
 	}
@@ -113,7 +135,9 @@ func TestRentalLifecycle(t *testing.T) {
 	report.Instances[0].State = "ready"
 	heartbeat()
 	cleanup := func() { admin.request(t, "POST", pool+"/confirm-cleanup", map[string]bool{"cleaned": true}, nil, 204) }
+	assertName("cleaning")
 	cleanup()
+	assertName("clear")
 
 	type attempt struct {
 		tenant string
@@ -219,6 +243,9 @@ func TestRentalLifecycle(t *testing.T) {
 	}
 	extended := time.Now().UTC().Add(2 * time.Minute).Truncate(time.Microsecond)
 	admin.request(t, "PUT", edit, editBody(extended), nil, 204)
+	if label := assertName("leased"); label.EndsAt == nil || !label.EndsAt.Equal(extended) || label.Tenant == "" {
+		t.Fatalf("renewal was not reflected in rental name: %+v", label)
+	}
 	newDates := decode[[]rental](t, renter.request(t, "GET", "/api/v1/rentals", nil, nil, 200))
 	if len(newDates) != 1 || newDates[0].ID != winner.rental || !newDates[0].EndsAt.Equal(extended) {
 		t.Fatalf("tenant did not see the updated lease: %+v", newDates)
@@ -238,6 +265,7 @@ func TestRentalLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Access must fail immediately, before the periodic expiry worker updates status.
+	assertName("expired")
 	admin.request(t, "PUT", edit, editBody(extended), nil, 409)
 	renter.request(t, "GET", oldPath+"/frame", nil, nil, 404)
 	renter.request(t, "PUT", oldPath, nil, nil, 404)
@@ -254,9 +282,11 @@ func TestRentalLifecycle(t *testing.T) {
 	if err := db.QueryRow(ctx, `SELECT status FROM rentals WHERE id=$1`, winner.rental).Scan(&state); err != nil || state != "expired" {
 		t.Fatalf("automatic expiry: %q %v", state, err)
 	}
+	assertName("expired")
 	upload(assigned[0], 2, 409)
 	admin.request(t, "POST", "/api/v1/admin/rentals", rentalBody(successor, time.Minute), nil, 409)
 	cleanup()
+	assertName("clear")
 
 	next := decode[map[string]any](t, admin.request(t, "POST", "/api/v1/admin/rentals", rentalBody(successor, 12*time.Second), nil, 201))
 	path := preview(nonOwner, testDevice)

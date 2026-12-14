@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -29,7 +28,14 @@ func (m *MuMu) Start(ctx context.Context) error {
 	if file, err := os.Stat(m.cfg.ScrcpyServer); err != nil || !file.Mode().IsRegular() {
 		return fmt.Errorf("找不到 scrcpy-server v%s 文件", scrcpyVersion)
 	}
-	return m.ADB.Start(ctx)
+	if err := m.ADB.Start(ctx); err != nil {
+		return err
+	}
+	if err := m.loadManagedBindings(); err != nil {
+		m.ADB.Close()
+		return err
+	}
+	return nil
 }
 
 func (m *MuMu) CheckVideo(ctx context.Context, device Device) error {
@@ -51,6 +57,14 @@ func (m *MuMu) CheckVideo(ctx context.Context, device Device) error {
 }
 
 func (m *MuMu) StreamVideo(ctx context.Context, device Device, send func([]byte) error) error {
+	return m.streamVideo(ctx, device, send, nil)
+}
+
+func (m *MuMu) StreamInteractive(ctx context.Context, device Device, send func([]byte) error, inputs <-chan video.Input) error {
+	return m.streamVideo(ctx, device, send, inputs)
+}
+
+func (m *MuMu) streamVideo(ctx context.Context, device Device, send func([]byte) error, inputs <-chan video.Input) error {
 	if err := m.verifyCaptureTarget(ctx, device); err != nil {
 		return err
 	}
@@ -78,9 +92,10 @@ func (m *MuMu) StreamVideo(ctx context.Context, device Device, send func([]byte)
 		return err
 	}
 	child, cancel := context.WithCancel(ctx)
-	cmd := exec.CommandContext(child, m.cfg.ADBPath, "-s", device.Serial, "shell",
+	cmd := localCommand(child, m.cfg.ADBPath, "-s", device.Serial, "shell",
 		"CLASSPATH="+scrcpyDevicePath, "app_process", "/", "com.genymobile.scrcpy.Server", scrcpyVersion,
-		"scid="+socketID, "tunnel_forward=true", "audio=false", "control=false", "cleanup=false",
+		"scid="+socketID, "tunnel_forward=true", "audio=false", "control="+strconv.FormatBool(inputs != nil), "cleanup=false",
+		"clipboard_autosync=false",
 		"send_device_meta=false", "video_codec=h264", "max_size=720", "max_fps=24", "video_bit_rate=2000000",
 		"video_codec_options=i-frame-interval:int=1")
 	cmd.Env, cmd.Stdout, cmd.Stderr = m.env, os.Stderr, os.Stderr
@@ -102,6 +117,17 @@ func (m *MuMu) StreamVideo(ctx context.Context, device Device, send func([]byte)
 		return err
 	}
 	defer connection.Close()
+	if inputs != nil {
+		dialer := net.Dialer{Timeout: 3 * time.Second}
+		control, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", portText))
+		if err != nil {
+			return fmt.Errorf("建立 scrcpy 控制通道: %w", err)
+		}
+		defer control.Close()
+		inputCtx, endInput := context.WithCancel(ctx)
+		defer endInput()
+		go writeScrcpyInputs(inputCtx, control, inputs)
+	}
 	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer stop()
 	reader := bufio.NewReader(connection)

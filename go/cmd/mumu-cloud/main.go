@@ -90,6 +90,12 @@ func run() error {
 			return fmt.Errorf("--insecure-local 仅支持回环地址")
 		}
 		app := platform.New(db, !*localHTTP)
+		if err := app.ConfigureAgentReleases(os.Getenv("MUMU_AGENT_RELEASE_DIR")); err != nil {
+			return err
+		}
+		if err := app.ConfigureWake(os.Getenv("MUMU_WAKE_TARGETS")); err != nil {
+			return err
+		}
 		handler, err := app.Handler(*web)
 		if err != nil {
 			return err

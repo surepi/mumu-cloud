@@ -17,6 +17,9 @@ let rentalSignature = "";
 let poolSignature = "";
 let poolVersion = 0;
 let tenants = [];
+let agentHosts = new Map();
+let hostVersion = 0;
+let hostSignature = "";
 
 function element(tag, text, css) {
   const node = document.createElement(tag);
@@ -166,8 +169,39 @@ function deviceRows(items) {
     badge(states[item.state] || item.state, item.state === "ready" ? "ok" : item.state === "starting" ? "warn" : ""),
     timeLabel(item.host_seen), timeLabel(item.instance_seen),
     item.frame_at ? timeLabel(item.frame_at) + (item.frame_fresh ? "" : " · 过期") : "—",
-    action(previews.has(item.id) ? "关闭预览" : "预览", "secondary", () => togglePreview(item)),
+    deviceActions(item),
   ]);
+}
+
+const powerLabels = {launch: "启动", shutdown: "关机", restart: "重启"};
+const powerStatuses = {queued: "待执行", running: "执行中", succeeded: "成功", failed: "失败", uncertain: "待核实"};
+
+function deviceActions(item) {
+  const preview = action(previews.has(item.id) ? "关闭预览" : "预览", "secondary", () => togglePreview(item));
+  if (!item.power_control && !item.power_status) return preview;
+  const ui = element("div", null, "device-actions");
+  ui.append(preview);
+  if (item.power_control) {
+    const pending = item.power_status === "queued" || item.power_status === "running";
+    const tenant = user.role === "tenant";
+    const commands = item.state === "stopped" ? ["launch"] : tenant ? ["restart"] : ["shutdown", "restart"];
+    for (const command of commands) {
+      const label = powerLabels[command];
+      const button = action(label, "quiet", async () => {
+        if (command !== "launch" && !window.confirm(`确定${label} ${item.name}（#${item.vm_index}）？当前预览会中断。`)) return;
+        await request((tenant ? "" : "/admin") + "/instances/" + item.id + "/power", {method: "POST", body: {action: command}});
+        await loadDevices();
+      });
+      button.disabled = pending;
+      ui.append(button);
+    }
+  }
+  if (item.power_status) {
+    const summary = powerLabels[item.power_action] + powerStatuses[item.power_status];
+    const hint = item.power_detail ? summary + " · " + item.power_detail : summary;
+    ui.append(element("small", hint, "power-status"));
+  }
+  return ui;
 }
 
 async function loadDevices() {
@@ -233,6 +267,7 @@ function release(item) {
   if (item.stopVideo) item.stopVideo();
   item.stopVideo = null;
   item.canvas.hidden = true;
+  item.inputBar.hidden = true;
   const lease = item.lease;
   item.lease = null;
   item.renewed = 0;
@@ -278,6 +313,8 @@ function togglePreview(device) {
   screen.append(image, canvas, placeholder);
   root.append(heading, screen, caption);
   const item = {device, root, caption, image, canvas, placeholder, lease: null, renewed: 0, url: null, busy: false};
+  item.inputBar = addPreviewInput(item);
+  root.append(item.inputBar);
   previews.set(device.id, item);
   byId("previews").append(root);
   byId("previewsPanel").hidden = false;
@@ -377,37 +414,25 @@ function showLiveVideo(item, path, lease) {
   item.stopVideo = openLivePreview(api + path + "/video", item.canvas, () => {
     if (!currentPreview(item) || item.lease !== lease) return;
     item.canvas.hidden = false;
+    item.inputBar.hidden = !item.device.input_control;
+    item.canvas.classList.toggle("controllable", !!item.device.input_control);
     item.placeholder.hidden = true;
   }, message => {
     if (!currentPreview(item) || item.lease !== lease) return;
     item.stopVideo = null;
     item.canvas.hidden = true;
+    item.inputBar.hidden = true;
     clearImage(item, message || waitingMessage(item.device));
   });
 }
 
 async function loadAdmin() {
   const currentUser = user;
-  const [hosts, viewers] = await Promise.all([
-    request("/admin/hosts").then((result) => result.json()),
+  const [_, viewers] = await Promise.all([
+    loadHosts(),
     request("/admin/users").then((result) => result.json()),
   ]);
   if (currentUser !== user || tab !== "admin") return;
-  table(byId("hosts"), ["主机", "状态", "最近在线", "操作"], hosts.map((host) => {
-    const controls = element("span");
-    controls.append(action(host.enabled ? "换发令牌" : "启用令牌", "quiet", async () => {
-      if (host.enabled && !window.confirm("换发后，旧令牌会立即失效。继续？")) return;
-      showToken(await (await request("/admin/hosts/" + host.id + "/rotate", {method: "POST"})).json());
-      await loadAdmin();
-    }));
-    if (host.enabled) controls.append(action("撤销", "quiet danger", async () => {
-      if (!window.confirm("撤销令牌后，这台 Windows 主机将停止接入。继续？")) return;
-      await request("/admin/hosts/" + host.id + "/token", {method: "DELETE"});
-      await loadAdmin();
-    }));
-    const status = !host.enabled ? "已撤销" : !host.online ? "离线" : host.discovery_ok ? "在线" : "发现失败";
-    return [host.name, badge(status, status === "在线" ? "ok" : status === "发现失败" ? "warn" : ""), timeLabel(host.last_seen), controls];
-  }), "还没有登记 Windows 主机");
   tenants = viewers.filter((viewer) => viewer.role === "tenant" && viewer.enabled);
   table(byId("users"), ["账号", "类型", "状态", "操作"], viewers.filter((viewer) => viewer.role !== "admin").map((viewer) => {
     const controls = element("span");
@@ -428,6 +453,84 @@ async function loadAdmin() {
       badge(viewer.enabled ? "启用" : "已停用", viewer.enabled ? "ok" : ""), controls];
   }), "还没有观看或租户账号");
   await loadRentalPool();
+}
+
+const hostActions = {provision: "模板交付", shutdown: "整机关机", restart: "整机重启"};
+
+async function loadHosts() {
+  const current = user;
+  const version = ++hostVersion;
+  const hosts = await (await request("/admin/hosts")).json();
+  if (version !== hostVersion || current !== user || tab !== "admin") return;
+  agentHosts = new Map(hosts.map(host => [host.id, host]));
+  const signature = JSON.stringify(hosts);
+  if (signature === hostSignature) return;
+  hostSignature = signature;
+  table(byId("hosts"), ["主机", "状态", "最近在线", "资源", "任务", "操作"], hosts.map(host => {
+    const controls = element("span");
+    const base = "/admin/hosts/" + host.id;
+    const busy = ["queued", "running"].includes(host.job_status);
+    controls.append(action(host.enabled ? "换发令牌" : "启用令牌", "quiet", async () => {
+      if (host.enabled && !window.confirm("换发后，旧令牌会立即失效。继续？")) return;
+      showToken(await (await request(base + "/rotate", {method: "POST"})).json());
+      await loadHosts();
+    }));
+    if (host.enabled) controls.append(action("撤销", "quiet danger", async () => {
+      if (!window.confirm("撤销后，这台主机将停止接入。继续？")) return;
+      await request(base + "/token", {method: "DELETE"});
+      await loadHosts();
+    }));
+    if (host.ops?.auto_discover || host.auto_pool) {
+      controls.append(action(host.auto_pool ? "关闭自动入池" : "开启自动入池", "secondary", async () => {
+        await request(base + "/auto-pool", {method: "PUT", body: {enabled: !host.auto_pool}});
+        await loadHosts();
+      }));
+    }
+    if (host.online && host.ops?.templates?.length) {
+      const create = action("模板创建", "secondary", () => showProvision(host));
+      create.disabled = busy;
+      controls.append(create);
+    }
+    if (host.online && host.ops?.power) {
+      for (const kind of ["shutdown", "restart"]) {
+        const button = action(hostActions[kind], "quiet danger", async () => {
+          if (!window.confirm(`确定对 ${host.name} 执行${hostActions[kind]}？`)) return;
+          await request(base + "/jobs", {method: "POST", body: {kind}});
+          await loadHosts();
+        });
+        button.disabled = busy;
+        controls.append(button);
+      }
+    }
+    if (!host.online && host.wake) controls.append(action("网络唤醒", "secondary", async () => {
+      await request(base + "/wake", {method: "POST"});
+      showNotice("已发出唤醒包，等待主机上线");
+    }));
+    const status = !host.enabled ? "已撤销" : !host.online ? "离线" : host.discovery_ok ? "在线" : "发现失败";
+    const statusStyle = status === "在线" ? "ok" : host.enabled ? "warn" : "";
+    const job = host.job_status ? `${hostActions[host.job_kind]} · ${powerStatuses[host.job_status]}${host.job_detail ? " · " + host.job_detail : ""}` : "—";
+    return [host.name, badge(status, statusStyle), timeLabel(host.last_seen), hostResources(host.ops?.metrics), job, controls];
+  }), "还没有登记 Windows 主机");
+}
+
+function hostResources(metrics) {
+  if (!metrics) return "—";
+  const usage = [];
+  if (metrics.cpu_percent != null) usage.push(`CPU ${metrics.cpu_percent}%`);
+  if (metrics.memory_total) usage.push(`内存 ${Math.round(100 * metrics.memory_used / metrics.memory_total)}%`);
+  const disk = metrics.disk_total ? Math.round(100 * metrics.disk_used / metrics.disk_total) : null;
+  if (disk !== null) usage.push(`磁盘 ${disk}%`);
+  return badge(usage.join(" · ") || "—", disk >= 90 ? "warn" : "");
+}
+
+function showProvision(host, instance) {
+  const form = byId("provisionForm");
+  form.elements.host_id.value = host.id;
+  form.elements.replace_instance_id.value = instance?.id || "";
+  choices(form.elements.template, "选择干净模板", host.ops.templates.map(name => [name, name]));
+  byId("provisionHeading").textContent = instance ? "从模板重建实例" : "从模板创建实例";
+  byId("provisionTarget").textContent = instance ? `${host.name} · #${instance.vm_index} ${instance.name}` : host.name;
+  byId("provisionDialog").showModal();
 }
 
 async function loadGrants() {
@@ -490,21 +593,29 @@ async function loadRentalPool() {
   choices(issueForm.elements.instance_id, "选择空闲实例",
     devices.filter((device) => device.state === "available" && device.ready).map(deviceChoice));
   choices(issueForm.elements.tenant_id, "选择租户", tenants.map((tenant) => [tenant.id, tenant.username]));
-  const pooled = devices.filter((device) => device.state !== "unlisted");
-  const signature = JSON.stringify(pooled);
+  const visible = devices.filter((device) => device.state !== "unlisted" || device.auto_discovered);
+  const signature = JSON.stringify([visible, Array.from(agentHosts.values()).map(h => [h.id, h.online, h.ops?.templates, h.job_status])]);
   if (signature === poolSignature) return;
   poolSignature = signature;
-  const labels = {cleaning: "待清理", available: "空闲", leased: "已出租"};
+  const labels = {unlisted: "待分配", cleaning: "待清理", available: "空闲", leased: "已出租", retired: "已退役"};
   table(byId("rentalPoolTable"), ["实例", "主机", "编号", "状态", "租户", "到期时间", "操作"],
-    pooled.map((device) => {
+    visible.map((device) => {
       let control = "—";
       if (device.state === "cleaning") {
-        control = action("确认清理并回池", "secondary", async () => {
+        control = element("span");
+        const cleaned = action("确认清理并回池", "secondary", async () => {
           if (!window.confirm("确认这台实例已经清理并恢复到可交付状态？")) return;
           await request("/admin/rental-pool/" + device.id + "/confirm-cleanup", {method: "POST", body: {cleaned: true}});
           await loadRentalPool();
         });
-        control.disabled = !device.ready;
+        cleaned.disabled = !device.ready;
+        control.append(cleaned);
+        const host = agentHosts.get(device.host_id);
+        if (host?.online && host.ops?.templates?.length) {
+          const rebuild = action("模板重建", "quiet", () => showProvision(host, device));
+          rebuild.disabled = ["queued", "running"].includes(host.job_status);
+          control.append(rebuild);
+        }
       } else if (device.rental_id) {
         control = element("span");
         control.append(action("修改到期时间", "secondary", () => showDeadlineEditor(device)),
@@ -516,7 +627,7 @@ async function loadRentalPool() {
       }
       const label = labels[device.state] || device.state;
       return [device.name, device.host_name, device.vm_index,
-        badge(label + (device.ready ? "" : " · ADB 不可用"), device.ready && device.state === "available" ? "ok" : "warn"),
+        badge(label + (device.ready || device.state === "retired" ? "" : " · ADB 不可用"), device.ready && device.state === "available" ? "ok" : "warn"),
         device.tenant, dateTimeLabel(device.ends_at), control];
     }), "还没有入池实例");
 }
@@ -607,6 +718,15 @@ submit("editDeadlineForm", async (form, body) => {
   await loadRentalPool();
 });
 byId("cancelDeadline").addEventListener("click", () => byId("editDeadlineDialog").close());
+submit("provisionForm", async (form, body) => {
+  await request("/admin/hosts/" + body.host_id + "/jobs", {
+    method: "POST", body: {kind: "provision", template: body.template, replace_instance_id: body.replace_instance_id},
+  });
+  byId("provisionDialog").close();
+  await loadHosts();
+  await loadRentalPool();
+});
+byId("cancelProvision").addEventListener("click", () => byId("provisionDialog").close());
 byId("editDeadlineDialog").addEventListener("close", () => {
   byId("editDeadlineForm").reset();
   byId("editDeadlineTarget").textContent = "";
@@ -662,7 +782,7 @@ window.addEventListener("pagehide", () => {
 });
 setInterval(() => {
   if (document.hidden || !user) return;
-  const refresh = tab === "admin" ? loadRentalPool : loadDevices;
+  const refresh = tab === "admin" ? async () => { await loadHosts(); await loadRentalPool(); } : loadDevices;
   refresh().catch(handleError);
 }, 5000);
 setInterval(() => {

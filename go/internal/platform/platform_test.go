@@ -217,7 +217,9 @@ func TestPostgreSQLMigrationAndPreview(t *testing.T) {
 
 	protocol := report{RunID: id(), Version: "test"}
 	for i := 0; i < 7; i++ {
-		protocol.Instances = append(protocol.Instances, reportedInstance{fmt.Sprintf("vm%d", i), "试点", fmt.Sprint(i), "ready", "idle"})
+		protocol.Instances = append(protocol.Instances, reportedInstance{
+			Local: fmt.Sprintf("vm%d", i), Name: "试点", Index: fmt.Sprint(i), State: "ready", Capture: "idle",
+		})
 	}
 	send := func() []assignment {
 		t.Helper()
