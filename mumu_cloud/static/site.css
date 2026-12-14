@@ -100,3 +100,13 @@ dialog p { color: var(--muted); margin-block: 12px; }
 }
 
 .rental-section { margin-block-end: 16px; }
+
+#incidents summary { cursor: pointer; padding: 14px 16px; color: var(--muted); }
+.fault-detail { display: inline-block; white-space: normal; min-width: 190px; max-width: 420px; overflow-wrap: anywhere; }
+#monthlyCard { align-items: center; padding-top: 8px; }
+#monthlyCard select { max-width: 100%; }
+#planForm label:last-of-type { flex-grow: 3; }
+
+.agent-update { display: grid; justify-items: start; gap: .35rem; min-width: 16rem; white-space: normal; }
+.agent-update small { line-height: 1.45; }
+.agent-update button { margin-top: .2rem; }

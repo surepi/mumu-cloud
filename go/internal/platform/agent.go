@@ -18,6 +18,7 @@ import (
 )
 
 type reportedInstance struct {
+	Fault          string `json:"fault,omitempty"`
 	Local          string `json:"local_id"`
 	Name           string `json:"name"`
 	Index          string `json:"vm_index"`
@@ -26,6 +27,8 @@ type reportedInstance struct {
 	AutoDiscovered bool   `json:"auto_discovered,omitempty"`
 }
 type report struct {
+	ManualUpdate bool               `json:"manual_update"`
+	CheckFailed  string             `json:"check_failed"`
 	RunID        string             `json:"run_id"`
 	Version      string             `json:"version"`
 	Instances    []reportedInstance `json:"instances"`
@@ -89,6 +92,9 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 				return fail(422, "自动发现实例标识无效")
 			}
 		}
+		if len([]rune(item.Fault)) > 320 || strings.ContainsRune(item.Fault, 0) {
+			return fail(422, "故障描述过长或无效")
+		}
 		switch item.State {
 		case "ready", "starting", "stopped", "unknown":
 		default:
@@ -122,6 +128,7 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 	type existing struct{ local, key string }
 	var old []existing
 	var enrolled []string
+	var check string
 	ready := make(map[string]bool)
 	ids := make(map[string]string)
 	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
@@ -141,10 +148,17 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE hosts SET last_seen=$1,discovery_ok=$2,version=$3,run_id=$4,power_control=$5,
-			tenant_power=$6,auto_shutdown=$7,input_control=$8,agent_info=$9::jsonb WHERE id=$10`,
+		if err := tx.QueryRow(ctx, `UPDATE hosts SET last_seen=$1,discovery_ok=$2,version=$3,run_id=$4,power_control=$5,
+ version_changed_at=CASE WHEN version IS NOT NULL AND version<>$3 THEN $1 ELSE version_changed_at END,
+ manual_update=$11,
+ update_error=CASE WHEN update_request<>'' AND update_request=$12 THEN '启动 Windows 更新计划任务失败'
+ WHEN version IS DISTINCT FROM $3 AND update_target=$3 THEN ''
+ WHEN update_request<>'' AND update_requested_at<clock_timestamp()-interval '1 minute' THEN '未收到检查请求，请核对 Windows 更新任务'
+ ELSE update_error END,
+ update_request=CASE WHEN update_request=$12 OR update_requested_at<clock_timestamp()-interval '1 minute' THEN '' ELSE update_request END,
+			tenant_power=$6,auto_shutdown=$7,input_control=$8,agent_info=$9::jsonb WHERE id=$10 RETURNING update_request`,
 			now, body.Instances != nil, body.Version, body.RunID, body.Power, body.Power && body.TenantPower, body.Power && body.AutoShutdown,
-			body.Video && body.Input, info, host.ID); err != nil {
+			body.Video && body.Input, info, host.ID, body.ManualUpdate, body.CheckFailed).Scan(&check); err != nil {
 			return err
 		}
 		if body.Instances == nil {
@@ -157,15 +171,26 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 				key = id()
 				ids[item.Local] = key
 			}
+			kind, detail := instanceFault(item)
+			if item.State == "unknown" && item.Fault == "" && strings.HasPrefix(body.Version, "go-0.6.") {
+				kind, detail = "unknown", "旧版 Agent 未上报异常原因"
+			}
 			result, err := tx.Exec(ctx, `
-				INSERT INTO instances(id,host_id,local_id,name,vm_index,state,capture_state,last_seen,binding_identity,auto_discovered)
-				VALUES($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,''),$10)
+                INSERT INTO instances(id,host_id,local_id,name,vm_index,state,capture_state,last_seen,binding_identity,auto_discovered,fault_kind,last_fault,fault_at)
+				VALUES($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,''),$10,$11,$12,CASE WHEN $11<>'' THEN $8::timestamptz END)
 				ON CONFLICT(host_id,local_id) DO UPDATE SET name=excluded.name,vm_index=excluded.vm_index,
 				state=excluded.state,capture_state=excluded.capture_state,last_seen=excluded.last_seen,
-				binding_identity=excluded.binding_identity,auto_discovered=instances.auto_discovered OR excluded.auto_discovered
+				fault_kind=CASE WHEN excluded.fault_kind<>'' THEN excluded.fault_kind ELSE instances.fault_kind END,
+ last_fault=CASE WHEN excluded.fault_kind<>'' THEN excluded.last_fault ELSE instances.last_fault END,
+ fault_at=COALESCE(excluded.fault_at,instances.fault_at),
+ recovered_at=CASE WHEN excluded.fault_kind<>'' THEN NULL
+ WHEN instances.fault_at IS NOT NULL AND instances.recovered_at IS NULL AND excluded.state='ready'
+ AND (instances.fault_kind<>'capture' OR excluded.capture_state='capturing') THEN excluded.last_seen
+ ELSE instances.recovered_at END,
+ binding_identity=excluded.binding_identity,auto_discovered=instances.auto_discovered OR excluded.auto_discovered
 				WHERE NOT (instances.auto_discovered OR excluded.auto_discovered)
 				OR (instances.vm_index=excluded.vm_index AND instances.binding_identity=excluded.binding_identity)`,
-				key, host.ID, item.Local, item.Name, item.Index, item.State, item.Capture, now, body.Bindings[item.Local], item.AutoDiscovered)
+				key, host.ID, item.Local, item.Name, item.Index, item.State, item.Capture, now, body.Bindings[item.Local], item.AutoDiscovered, kind, detail)
 			if err != nil {
 				return err
 			}
@@ -240,6 +265,9 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	response := map[string]any{"tasks": tasks}
+	if body.ManualUpdate && check != "" {
+		response["check_update"] = check
+	}
 	if body.RentalNames && body.Instances != nil {
 		labels, err := s.rentalNames(ctx, host.ID, now)
 		if err != nil {

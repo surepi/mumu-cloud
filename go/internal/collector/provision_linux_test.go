@@ -72,3 +72,56 @@ esac
 		t.Fatal("duplicate managed instance")
 	}
 }
+
+func TestCloneRequiresOriginalStoppedTemplate(t *testing.T) {
+	dir := t.TempDir()
+	manager := filepath.Join(dir, "manager")
+	script := `#!/bin/sh
+set -eu
+case "$1" in
+  info)
+    if [ "$3" = all ]; then
+      printf '[{"index":"0","created_timestamp":%s,"name":"Template","is_process_started":%s}' "$(cat stamp)" "$(cat live)"
+      if [ -f cloned ]; then printf ',{"index":"2","created_timestamp":200,"name":"Clone","is_process_started":false}'; fi
+      printf ']'
+    else
+      test "$3" = 2
+      live=false
+      if [ -f running ]; then live=true; fi
+      printf '{"index":"2","created_timestamp":200,"name":"Clone","is_process_started":%s,"is_android_started":%s}' "$live" "$live"
+    fi ;;
+  clone) test "$*" = 'clone -v 0 -n 1'; test ! -f cloned; touch cloned ;;
+  control) test "$*" = 'control -v 2 launch'; touch running ;;
+  *) exit 2 ;;
+esac
+`
+	write := func(name, content string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("manager", script)
+	m, err := NewMuMu(Config{Mode: "local_mumu", AutoDiscover: true, ADBPath: manager, ManagerPath: manager, ADBStateDir: dir, LocalInstances: []LocalInstance{{ID: "win-0", Index: "0", CreatedTimestamp: "100"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := hostops.Task{ID: strings.Repeat("b", 32), Template: "clone-0-100"}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	write("stamp", "100")
+	write("live", "true")
+	if got := m.provision(ctx, job); got.Status != "failed" {
+		t.Fatal(got)
+	}
+	write("live", "false")
+	write("stamp", "101")
+	if got := m.provision(ctx, job); got.Status != "failed" {
+		t.Fatal(got)
+	}
+	write("stamp", "100")
+	for range 2 {
+		if got := m.provision(ctx, job); got.Status != "succeeded" || got.Identity != "200" {
+			t.Fatal(got)
+		}
+	}
+}

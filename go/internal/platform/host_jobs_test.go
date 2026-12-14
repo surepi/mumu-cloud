@@ -61,6 +61,9 @@ func TestTemplateReplacementAndExpiryAfterAgentReconnect(t *testing.T) {
 		body := map[string]any{"instance_id": device, "tenant_id": tenant["id"], "ends_at": time.Now().Add(time.Minute)}
 		return decode[map[string]any](t, admin.request(t, "POST", "/api/v1/admin/rentals", body, nil, 201))["id"].(string)
 	}
+	policy := "/api/v1/admin/hosts/" + host["id"] + "/recycle"
+	enable := map[string]string{"template": "clean"}
+	admin.request(t, "PUT", policy, enable, nil, 409)
 	rental := issue(old)
 	hostJobs := "/api/v1/admin/hosts/" + host["id"] + "/jobs"
 	admin.request(t, "POST", hostJobs, map[string]string{"kind": "restart"}, nil, 409)
@@ -131,7 +134,49 @@ func TestTemplateReplacementAndExpiryAfterAgentReconnect(t *testing.T) {
 	}
 	newRental := issue(newID)
 	admin.request(t, "POST", hostJobs, map[string]string{"kind": "shutdown"}, nil, 409)
-	renter.request(t, "POST", "/api/v1/rentals/"+newRental+"/return", nil, nil, 204)
+	admin.request(t, "PUT", policy, enable, nil, 204)
+	if _, err := db.Exec(ctx, `UPDATE rentals SET starts_at=now()-interval '1 hour', ends_at=now()-interval '1 second' WHERE id=$1`, newRental); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.expireRentals(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.expirePowerTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	agent.request(t, "POST", "/agent/v1/power/claim", runData(), nil, 200)
+	finishPower(newRental)
+	if err := app.queueRebuilds(ctx); err != nil {
+		t.Fatal(err)
+	}
+	agent.request(t, "POST", "/agent/v1/host-jobs/claim", runData(), nil, 204)
+	report.Instances[1].State = "stopped"
+	sync()
+	for range 2 {
+		if err := app.queueRebuilds(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	auto := decode[hostops.Task](t, agent.request(t, "POST", "/agent/v1/host-jobs/claim", runData(), nil, 200))
+	if auto.ReplaceLocal != newLocal || auto.Template != "clean" {
+		t.Fatal(auto)
+	}
+	local := hostops.LocalID(auto.ID)
+	report.Bindings[local] = "1002"
+	report.Instances = append(report.Instances, reportedInstance{Local: local, Name: "Rebuilt", Index: "2", State: "unknown"})
+	sync()
+	receipt.Identity = "1002"
+	agent.request(t, "PUT", "/agent/v1/host-jobs/"+auto.ID, receipt, nil, 409)
+	report.Instances[2].State = "ready"
+	sync()
+	agent.request(t, "PUT", "/agent/v1/host-jobs/"+auto.ID, receipt, nil, 204)
+	if err := app.queueRebuilds(ctx); err != nil {
+		t.Fatal(err)
+	}
+	agent.request(t, "POST", "/agent/v1/host-jobs/claim", runData(), nil, 204)
+	if err := db.QueryRow(ctx, `SELECT p.state FROM rental_pool p JOIN instances i ON i.id=p.instance_id WHERE i.local_id=$1`, local).Scan(&newState); err != nil || newState != "available" {
+		t.Fatal(err, newState)
+	}
 	admin.request(t, "POST", hostJobs, map[string]string{"kind": "restart"}, nil, 202)
 	restart := decode[hostops.Task](t, agent.request(t, "POST", "/agent/v1/host-jobs/claim", runData(), nil, 200))
 	if restart.Kind != "restart" {

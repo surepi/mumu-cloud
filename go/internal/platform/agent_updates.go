@@ -33,7 +33,8 @@ func (s *Server) agentUpdating(host string, now time.Time) bool {
 }
 
 func (s *Server) agentRelease(w http.ResponseWriter, r *http.Request) error {
-	if _, err := s.authenticateHost(r.Context(), r.Header.Get("Authorization")); err != nil {
+	host, err := s.authenticateHost(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
 		return err
 	}
 	if s.agentReleases == "" {
@@ -54,6 +55,10 @@ func (s *Server) agentRelease(w http.ResponseWriter, r *http.Request) error {
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
+		return err
+	}
+	if _, err = s.db.Exec(r.Context(), `UPDATE hosts SET update_checked_at=clock_timestamp(),update_request='',
+ update_error=CASE WHEN update_error IN ('启动 Windows 更新计划任务失败','未收到检查请求，请核对 Windows 更新任务') THEN '' ELSE update_error END WHERE id=$1`, host.ID); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -162,6 +167,9 @@ func (s *Server) claimAgentUpdate(w http.ResponseWriter, r *http.Request) error 
 		}
 	}
 	claim := agentUpdate{id: id(), expires: now.Add(agentUpdateTTL)}
+	if _, err = s.db.Exec(ctx, `UPDATE hosts SET update_target=$2,update_started_at=clock_timestamp(),update_error='',update_request='' WHERE id=$1`, host.ID, body.Target); err != nil {
+		return err
+	}
 	s.agentUpdates[host.ID] = claim
 	writeJSON(w, 200, map[string]any{"id": claim.id, "run_id": host.RunID, "discovery_ok": host.DiscoveryOK})
 	return nil
@@ -175,6 +183,9 @@ func (s *Server) finishAgentUpdate(w http.ResponseWriter, r *http.Request) error
 		return err
 	}
 	if claim := s.agentUpdates[host.ID]; claim.id == r.PathValue("claim") {
+		if _, err = s.db.Exec(r.Context(), `UPDATE hosts SET update_started_at=NULL,update_error=CASE WHEN version=update_target THEN '' ELSE '更新结束后未确认新版心跳，请检查是否回退' END WHERE id=$1`, host.ID); err != nil {
+			return err
+		}
 		delete(s.agentUpdates, host.ID)
 	}
 	w.WriteHeader(204)

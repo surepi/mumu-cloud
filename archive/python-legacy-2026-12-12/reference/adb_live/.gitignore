@@ -1,5 +1,0 @@
-.venv/
-__pycache__/
-.auth-hashes.json
-watch-passwords.txt
-pause.flag

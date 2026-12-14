@@ -20,6 +20,9 @@ type hostOperator interface {
 
 func (m *MuMu) hostInfo() hostops.Info {
 	info := hostops.Info{Power: m.cfg.HostPower, AutoDiscover: m.cfg.AutoDiscover}
+	if zero, ok := m.lookupBinding("win-0"); ok && zero.Index == "0" {
+		info.Templates = append(info.Templates, "clone-0-"+zero.CreatedTimestamp)
+	}
 	for alias := range m.cfg.Templates {
 		info.Templates = append(info.Templates, alias)
 	}

@@ -35,19 +35,23 @@ func (s *Server) adminWrite(r *http.Request, change func(pgx.Tx, user) error, co
 }
 
 type host struct {
-	ID          string       `json:"id"`
-	Name        string       `json:"name"`
-	LastSeen    *float64     `json:"last_seen"`
-	DiscoveryOK bool         `json:"discovery_ok"`
-	Version     *string      `json:"version"`
-	Enabled     bool         `json:"enabled"`
-	Online      bool         `json:"online"`
-	AutoPool    bool         `json:"auto_pool"`
-	Ops         hostops.Info `json:"ops"`
-	JobKind     string       `json:"job_kind,omitempty"`
-	JobStatus   string       `json:"job_status,omitempty"`
-	JobDetail   string       `json:"job_detail,omitempty"`
-	Wake        bool         `json:"wake,omitempty"`
+	updateDashboard
+	TemplateReady   bool         `json:"template_ready"`
+	RecycleTemplate string       `json:"recycle_template"`
+	TestedTemplates []string     `json:"tested_templates"`
+	ID              string       `json:"id"`
+	Name            string       `json:"name"`
+	LastSeen        *float64     `json:"last_seen"`
+	DiscoveryOK     bool         `json:"discovery_ok"`
+	Version         *string      `json:"version"`
+	Enabled         bool         `json:"enabled"`
+	Online          bool         `json:"online"`
+	AutoPool        bool         `json:"auto_pool"`
+	Ops             hostops.Info `json:"ops"`
+	JobKind         string       `json:"job_kind,omitempty"`
+	JobStatus       string       `json:"job_status,omitempty"`
+	JobDetail       string       `json:"job_detail,omitempty"`
+	Wake            bool         `json:"wake,omitempty"`
 }
 
 func (s *Server) listHosts(w http.ResponseWriter, r *http.Request) error {
@@ -55,7 +59,12 @@ func (s *Server) listHosts(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	rows, err := s.db.Query(r.Context(), `SELECT h.id,h.name,h.last_seen,h.discovery_ok,h.version,h.token_hash IS NOT NULL,
-		h.token_hash IS NOT NULL AND h.last_seen IS NOT NULL AND h.last_seen>$1,h.auto_pool,h.agent_info,
+		h.token_hash IS NOT NULL AND h.last_seen IS NOT NULL AND h.last_seen>$1,h.auto_pool,h.agent_info,h.recycle_template,h.manual_update,h.version_changed_at,h.update_checked_at,h.update_request,h.update_requested_at,h.update_target,h.update_started_at,h.update_error,
+ EXISTS(SELECT 1 FROM instances z WHERE z.host_id=h.id AND z.local_id='win-0'
+ AND z.vm_index='0' AND z.binding_identity=h.template_identity AND z.state='stopped'
+ AND NOT EXISTS(SELECT 1 FROM rentals r WHERE r.instance_id=z.id AND r.status='active')),
+ ARRAY(SELECT DISTINCT t.template FROM host_jobs t WHERE t.host_id=h.id AND t.kind='provision'
+ AND t.replacing_id IS NOT NULL AND t.status='succeeded' ORDER BY t.template),
 		COALESCE(j.kind,''),COALESCE(j.status,''),COALESCE(j.detail,'')
 		FROM hosts h LEFT JOIN LATERAL (SELECT kind,status,detail FROM host_jobs WHERE host_id=h.id
 		ORDER BY requested_at DESC,id DESC LIMIT 1) j ON true ORDER BY h.name,h.id`, time.Now().Add(-hostTTL))
@@ -63,14 +72,17 @@ func (s *Server) listHosts(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	defer rows.Close()
+	latest := s.latestAgent()
 	result := []host{}
 	for rows.Next() {
 		var h host
 		var last *time.Time
 		if err := rows.Scan(&h.ID, &h.Name, &last, &h.DiscoveryOK, &h.Version, &h.Enabled, &h.Online, &h.AutoPool,
-			&h.Ops, &h.JobKind, &h.JobStatus, &h.JobDetail); err != nil {
+			&h.Ops, &h.RecycleTemplate, &h.Manual, &h.Changed, &h.Checked, &h.request, &h.requested, &h.target, &h.started, &h.Detail, &h.TemplateReady, &h.TestedTemplates, &h.JobKind, &h.JobStatus, &h.JobDetail); err != nil {
 			return err
 		}
+		h.Latest = latest
+		h.classify(h.Version, time.Now())
 		h.LastSeen = epoch(last)
 		_, h.Wake = s.wakeTargets[h.ID]
 		result = append(result, h)

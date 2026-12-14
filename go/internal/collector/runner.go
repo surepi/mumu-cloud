@@ -27,7 +27,7 @@ import (
 )
 
 const interval = 5 * time.Second
-const Version = "go-0.6.0"
+const Version = "go-0.7.1"
 
 var credential = regexp.MustCompile(`^[A-Za-z0-9_-]{32,100}$`)
 var ErrRevoked = errors.New("主机凭据已撤销或无效")
@@ -58,6 +58,7 @@ type transport struct {
 }
 
 type deviceReport struct {
+	Fault          string `json:"fault,omitempty"`
 	ID             string `json:"local_id"`
 	Name           string `json:"name"`
 	Index          string `json:"vm_index"`
@@ -75,6 +76,7 @@ type assignment struct {
 type photoTask struct {
 	id       string
 	status   string
+	detail   string
 	sequence int64
 	failures int
 	deadline time.Time
@@ -82,24 +84,25 @@ type photoTask struct {
 }
 
 type Runner struct {
-	source            Source
-	video             videoSource
-	interactive       interactiveVideoSource
-	hostOps           hostOperator
-	runHostOperations bool
-	power             powerSource
-	tenantPower       bool
-	autoShutdown      bool
-	mumuNames         rentalNameSource
-	nameUpdates       chan rentalNameBatch
-	transport         transport
-	parallel          int
-	runID             string
-	mu                sync.Mutex
-	devices           map[string]Device
-	tasks             map[string]*photoTask
-	active            map[string]activeCapture
-	workers           sync.WaitGroup
+	lastCheck, checkFailed string
+	source                 Source
+	video                  videoSource
+	interactive            interactiveVideoSource
+	hostOps                hostOperator
+	runHostOperations      bool
+	power                  powerSource
+	tenantPower            bool
+	autoShutdown           bool
+	mumuNames              rentalNameSource
+	nameUpdates            chan rentalNameBatch
+	transport              transport
+	parallel               int
+	runID                  string
+	mu                     sync.Mutex
+	devices                map[string]Device
+	tasks                  map[string]*photoTask
+	active                 map[string]activeCapture
+	workers                sync.WaitGroup
 }
 
 func NewRunner(cfg Config, source Source) (*Runner, error) {
@@ -116,7 +119,7 @@ func NewRunner(cfg Config, source Source) (*Runner, error) {
 	}
 	video, _ := source.(videoSource)
 	var ops hostOperator
-	if cfg.MonitorHost || cfg.HostPower || len(cfg.Templates) > 0 {
+	if cfg.MonitorHost || cfg.HostPower || len(cfg.Templates) > 0 || cfg.AutoDiscover {
 		var supported bool
 		ops, supported = source.(hostOperator)
 		if !supported {
@@ -167,7 +170,7 @@ func NewRunner(cfg Config, source Source) (*Runner, error) {
 	}
 	client := &http.Client{Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return &Runner{
-		source: source, video: video, interactive: interactive, hostOps: ops, runHostOperations: cfg.HostPower || len(cfg.Templates) > 0,
+		source: source, video: video, interactive: interactive, hostOps: ops, runHostOperations: cfg.HostPower || len(cfg.Templates) > 0 || cfg.AutoDiscover,
 		power: power, mumuNames: names, nameUpdates: nameUpdates,
 		tenantPower: cfg.TenantPower, autoShutdown: cfg.AutoShutdown,
 		transport: transport{base.String(), cfg.Token, client},
@@ -202,6 +205,11 @@ func (t transport) request(ctx context.Context, method, path string, data []byte
 	}
 }
 
+func faultText(raw string) string {
+	detail := []rune(strings.Join(strings.Fields(strings.ReplaceAll(raw, "\x00", " ")), " "))
+	return string(detail[:min(240, len(detail))])
+}
+
 func (r *Runner) sync(ctx context.Context) error {
 	found, err := r.source.Discover(ctx)
 	if errors.Is(err, ErrADBExited) {
@@ -223,12 +231,16 @@ func (r *Runner) sync(ctx context.Context) error {
 				bindings[device.ID] = device.bindingIdentity
 			}
 			capture := "idle"
+			detail := device.fault
 			if task := r.tasks[device.ID]; task != nil {
 				capture = task.status
+				if device.State == "ready" && capture == "error" {
+					detail = task.detail
+				}
 			}
 			reports = append(reports, deviceReport{
 				ID: device.ID, Name: device.Name, Index: device.Index, State: device.State,
-				Capture: capture, AutoDiscovered: device.autoDiscovered,
+				Capture: capture, Fault: detail, AutoDiscovered: device.autoDiscovered,
 			})
 		}
 	}
@@ -239,7 +251,7 @@ func (r *Runner) sync(ctx context.Context) error {
 		hostInfo = r.hostOps.hostInfo()
 	}
 	payload, err := json.Marshal(map[string]any{
-		"run_id": r.runID, "version": Version, "instances": reports, "video": r.video != nil, "power_control": r.power != nil,
+		"manual_update": supportsUpdateTask, "check_failed": r.checkFailed, "run_id": r.runID, "version": Version, "instances": reports, "video": r.video != nil, "power_control": r.power != nil,
 		"sync_rental_names": r.mumuNames != nil,
 		"tenant_power":      r.tenantPower, "auto_shutdown": r.autoShutdown, "bindings": bindings,
 		"input_control": r.interactive != nil,
@@ -254,11 +266,19 @@ func (r *Runner) sync(ctx context.Context) error {
 		return err
 	}
 	var result struct {
+		Check       string             `json:"check_update"`
 		Tasks       []assignment       `json:"tasks"`
 		RentalNames []rentalname.Label `json:"rental_names"`
 	}
 	if err := json.Unmarshal(raw, &result); err != nil {
 		return err
+	}
+	if supportsUpdateTask && result.Check != "" && result.Check != r.lastCheck {
+		r.lastCheck, r.checkFailed = result.Check, ""
+		if err := startUpdateTask(ctx); err != nil {
+			r.checkFailed = result.Check
+			slog.Warn("启动更新计划任务失败", "error", err)
+		}
 	}
 	if r.mumuNames != nil {
 		r.queueRentalNames(found, result.RentalNames, start.Add(12*time.Second))
@@ -445,6 +465,7 @@ func (r *Runner) finish(result outcome) {
 	default:
 		slog.Warn("实例采集失败", "instance", result.device, "error", result.err)
 		task.status = "error"
+		task.detail = faultText(result.err.Error())
 		task.failures++
 		delay := interval * (1 << min(task.failures-1, 3))
 		task.due = time.Now().Add(min(delay, 30*time.Second))

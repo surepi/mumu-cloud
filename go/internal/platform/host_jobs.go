@@ -64,9 +64,21 @@ func (s *Server) queueHostJob(w http.ResponseWriter, r *http.Request) error {
 			if !slices.Contains(info.Templates, body.Template) {
 				return fail(409, "此主机尚未登记该模板")
 			}
+			if strings.HasPrefix(body.Template, "clone-0-") {
+				var ok bool
+				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM hosts h JOIN instances i ON i.host_id=h.id
+ WHERE h.id=$1 AND i.local_id='win-0' AND i.vm_index='0' AND h.template_identity=i.binding_identity
+ AND 'clone-0-'||h.template_identity=$2 AND i.state='stopped'
+ AND NOT EXISTS(SELECT 1 FROM rentals r WHERE r.instance_id=i.id AND r.status='active'))`, host, body.Template).Scan(&ok); err != nil {
+					return err
+				}
+				if !ok {
+					return fail(409, "需等待 0 号原租约结束且模板停机")
+				}
+			}
 			if body.Replace != "" {
 				err := tx.QueryRow(ctx, `SELECT i.binding_identity FROM rental_pool p JOIN instances i ON i.id=p.instance_id
-					WHERE i.id=$1 AND i.host_id=$2 AND p.state='cleaning' FOR UPDATE OF p`, body.Replace, host).Scan(&identity)
+					WHERE i.id=$1 AND i.host_id=$2 AND p.state='cleaning' AND NOT (i.vm_index='0' AND EXISTS(SELECT 1 FROM hosts WHERE id=$2 AND template_identity IS NOT NULL)) FOR UPDATE OF p`, body.Replace, host).Scan(&identity)
 				if errors.Is(err, pgx.ErrNoRows) || (err == nil && identity == nil) {
 					return fail(409, "需要同一主机上已绑定的待清理实例")
 				}
@@ -159,7 +171,11 @@ func (s *Server) claimHostJob(w http.ResponseWriter, r *http.Request) error {
 		err := tx.QueryRow(ctx, `SELECT j.id,j.kind,j.template,COALESCE(i.local_id,''),COALESCE(j.replacing_identity,'')
 			FROM host_jobs j JOIN hosts h ON h.id=j.host_id LEFT JOIN instances i ON i.id=j.replacing_id
 			WHERE j.host_id=$1 AND j.run_id=$2 AND j.status='queued' AND j.requested_at>$3
-			AND ((j.kind='provision' AND h.agent_info->'templates' ? j.template AND
+			AND (j.template NOT LIKE 'clone-0-%' OR EXISTS(SELECT 1 FROM instances z WHERE z.host_id=h.id
+ AND z.local_id='win-0' AND z.vm_index='0' AND z.binding_identity=h.template_identity AND z.state='stopped'
+ AND 'clone-0-'||z.binding_identity=j.template AND NOT EXISTS(SELECT 1 FROM rentals r WHERE r.instance_id=z.id AND r.status='active')))
+ AND (j.expiry_rental IS NULL OR (i.state='stopped' AND h.recycle_template=j.template AND h.auto_shutdown))
+ AND ((j.kind='provision' AND h.agent_info->'templates' ? j.template AND
 			    (j.replacing_id IS NULL OR (i.binding_identity=j.replacing_identity AND EXISTS (
 					SELECT 1 FROM rental_pool p WHERE p.instance_id=i.id AND p.state='cleaning'))))
 			    OR (j.kind IN ('shutdown','restart') AND h.agent_info->>'power'='true'))

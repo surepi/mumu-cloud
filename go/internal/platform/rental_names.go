@@ -9,8 +9,8 @@ import (
 
 func (s *Server) rentalNames(ctx context.Context, hostID string, now time.Time) ([]rentalname.Label, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT i.local_id,COALESCE(p.state,''),COALESCE(r.status,''),r.ends_at,COALESCE(u.username,'')
-		FROM instances i LEFT JOIN rental_pool p ON p.instance_id=i.id
+		SELECT i.local_id,CASE WHEN h.template_identity IS NOT NULL AND i.vm_index='0' AND p.state<>'leased' THEN 'template' ELSE COALESCE(p.state,'') END,COALESCE(r.status,''),r.ends_at,COALESCE(u.username,'')
+		FROM instances i JOIN hosts h ON h.id=i.host_id LEFT JOIN rental_pool p ON p.instance_id=i.id
 		LEFT JOIN LATERAL (
 			SELECT tenant_id,status,ends_at FROM rentals
 			WHERE instance_id=i.id AND (
@@ -33,6 +33,9 @@ func (s *Server) rentalNames(ctx context.Context, hostID string, now time.Time) 
 			return nil, err
 		}
 		switch {
+		case pool == "template":
+			label.State = "template"
+			label.Tenant, label.EndsAt = "", nil
 		case (pool == "leased" || status == "expired") && label.EndsAt != nil:
 			label.State = "leased"
 			if !label.EndsAt.After(now) {

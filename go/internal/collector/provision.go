@@ -91,12 +91,22 @@ func (m *MuMu) provision(ctx context.Context, task hostops.Task) hostops.Result 
 	if !isHostJobID(task.ID) {
 		return hostops.Result{Status: "failed", Detail: "模板任务标识无效"}
 	}
-	path, allowed := m.cfg.Templates[task.Template]
-	if !allowed {
-		return hostops.Result{Status: "failed", Detail: "未登记该模板"}
-	}
-	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
-		return hostops.Result{Status: "failed", Detail: "模板文件不可用"}
+	var command []string
+	if strings.HasPrefix(task.Template, "clone-0-") {
+		zero, ok := m.lookupBinding("win-0")
+		if !ok || zero.Index != "0" || task.Template != "clone-0-"+zero.CreatedTimestamp || task.ReplaceLocal == zero.ID {
+			return hostops.Result{Status: "failed", Detail: "0 号模板绑定不匹配"}
+		}
+		command = []string{"clone", "-v", "0", "-n", "1"}
+	} else {
+		path, allowed := m.cfg.Templates[task.Template]
+		if !allowed {
+			return hostops.Result{Status: "failed", Detail: "未登记该模板"}
+		}
+		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+			return hostops.Result{Status: "failed", Detail: "模板文件不可用"}
+		}
+		command = []string{"import", "-p", path, "-n", "1"}
 	}
 	if task.ReplaceLocal != "" && m.powerBinding(task.ReplaceLocal) != task.ReplaceIdentity {
 		return hostops.Result{Status: "failed", Detail: "待回收实例绑定已变化"}
@@ -114,7 +124,18 @@ func (m *MuMu) provision(ctx context.Context, task hostops.Task) hostops.Result 
 		for _, instance := range inventory {
 			old[instance.Index] = true
 		}
-		raw, err := m.managerCommand(ctx, 120*time.Second, "import", "-p", path, "-n", "1")
+		if command[0] == "clone" {
+			valid := false
+			for _, item := range inventory {
+				if item.Index == "0" && item.State == "stopped" && task.Template == "clone-0-"+item.CreatedTimestamp {
+					valid = true
+				}
+			}
+			if !valid {
+				return hostops.Result{Status: "failed", Detail: "0 号模板未停机或身份已改变"}
+			}
+		}
+		raw, err := m.managerCommand(ctx, 120*time.Second, command...)
 		if err != nil {
 			return hostops.Result{Status: "uncertain", Detail: "模板导入未返回，请检查多开器"}
 		}

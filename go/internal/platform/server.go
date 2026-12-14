@@ -89,6 +89,13 @@ func (s *Server) Handler(webRoot string) (http.Handler, error) {
 	mux.HandleFunc("GET /api/v1/previews/{preview}/video", respond(s.getVideo))
 	mux.HandleFunc("GET /agent/v1/instances/{instance}/video", respond(s.uploadVideo))
 	for route, handler := range map[string]endpoint{
+		"PUT /api/v1/admin/hosts/{host}/recycle":                    s.setRecycleTemplate,
+		"GET /api/v1/shop":                                          s.shop,
+		"POST /api/v1/admin/plans":                                  s.createPlan,
+		"PUT /api/v1/admin/plans/{plan}":                            s.enablePlan,
+		"POST /api/v1/orders":                                       s.placeOrder,
+		"POST /api/v1/orders/{order}/cancel":                        s.cancelOrder,
+		"POST /api/v1/admin/orders/{order}/confirm":                 s.confirmOrder,
 		"POST /api/v1/login":                                        s.login,
 		"GET /api/v1/session":                                       s.session,
 		"POST /api/v1/logout":                                       s.logout,
@@ -100,6 +107,7 @@ func (s *Server) Handler(webRoot string) (http.Handler, error) {
 		"POST /api/v1/previews/{preview}/input":                     s.previewInput,
 		"GET /api/v1/previews/{preview}/frame":                      s.getFrame,
 		"POST /agent/v1/sync":                                       s.syncAgent,
+		"POST /api/v1/admin/hosts/{host}/check-update":              s.requestAgentCheck,
 		"GET /agent/v1/updates/release":                             s.agentRelease,
 		"GET /agent/v1/updates/binary/{version}":                    s.agentReleaseBinary,
 		"GET /agent/v1/updates/status":                              s.agentUpdateStatus,
@@ -230,9 +238,12 @@ func (s *Server) Sweep(ctx context.Context) {
 			}
 			hostCtx, hostCancel := context.WithTimeout(ctx, 3*time.Second)
 			err = s.expireHostJobs(hostCtx)
+			if err == nil {
+				err = s.queueRebuilds(hostCtx)
+			}
 			hostCancel()
 			if err != nil && ctx.Err() == nil {
-				slog.Warn("主机任务超时处理失败", "error", err)
+				slog.Warn("主机任务或到期重建处理失败", "error", err)
 			}
 		}
 	}

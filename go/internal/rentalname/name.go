@@ -9,7 +9,7 @@ import (
 
 const marker = " 【租约 "
 
-var suffixPattern = regexp.MustCompile(`^ 【租约 ([^\s【】]+ )?([0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} (到期|已到期)|待清理)】$`)
+var suffixPattern = regexp.MustCompile(`^ 【租约 ([^\s【】]+ )?([0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} (到期|已到期)|待清理|模板专用)】$`)
 var beijing = time.FixedZone("Asia/Shanghai", 8*3600)
 
 type Label struct {
@@ -48,6 +48,8 @@ func (label Label) Suffix() (string, bool) {
 		name += " "
 	}
 	switch label.State {
+	case "template":
+		return marker + "模板专用】", true
 	case "cleaning":
 		return marker + name + "待清理】", true
 	case "leased", "expired":

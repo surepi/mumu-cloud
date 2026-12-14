@@ -11,6 +11,7 @@ import (
 )
 
 type rental struct {
+	Reserved      bool      `json:"reserved"`
 	ID            string    `json:"id"`
 	InstanceID    string    `json:"instance_id"`
 	TenantID      string    `json:"tenant_id"`
@@ -22,6 +23,13 @@ type rental struct {
 }
 
 type poolDevice struct {
+	Reserved    bool       `json:"reserved"`
+	DeviceState string     `json:"device_state"`
+	FaultKind   string     `json:"fault_kind"`
+	LastFault   string     `json:"last_fault"`
+	FaultAt     *time.Time `json:"fault_at"`
+	RecoveredAt *time.Time `json:"recovered_at"`
+
 	ID             string     `json:"id"`
 	Name           string     `json:"name"`
 	Index          string     `json:"vm_index"`
@@ -36,7 +44,7 @@ type poolDevice struct {
 }
 
 func readySQL(cutoff string) string {
-	return `COALESCE(i.state='ready' AND h.discovery_ok AND h.token_hash IS NOT NULL AND h.last_seen>` + cutoff + `
+	return `COALESCE(i.state='ready' AND (h.template_identity IS NULL OR i.vm_index<>'0') AND (i.fault_at IS NULL OR i.recovered_at IS NOT NULL) AND h.discovery_ok AND h.token_hash IS NOT NULL AND h.last_seen>` + cutoff + `
 		AND (h.maintenance_until IS NULL OR h.maintenance_until<=clock_timestamp()),false)`
 }
 
@@ -45,7 +53,9 @@ func (s *Server) listPool(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	rows, err := s.db.Query(r.Context(), `
-		SELECT i.id,i.name,i.vm_index,h.name,h.id,COALESCE(p.state,'unlisted'),`+readySQL("$1")+`,i.auto_discovered,r.id,u.username,r.ends_at
+		SELECT i.id,i.name,i.vm_index,h.name,h.id,COALESCE(p.state,'unlisted'),`+readySQL("$1")+`
+ AND NOT EXISTS(SELECT 1 FROM instance_power_tasks t WHERE t.instance_id=i.id AND t.status IN ('queued','running'))
+ AND NOT EXISTS(SELECT 1 FROM host_jobs j WHERE j.host_id=i.host_id AND j.status IN ('queued','running')),i.auto_discovered,r.id,u.username,r.ends_at,i.state,i.fault_kind,i.last_fault,i.fault_at,i.recovered_at,(h.template_identity IS NOT NULL AND i.vm_index='0')
 		FROM instances i JOIN hosts h ON h.id=i.host_id
 		LEFT JOIN rental_pool p ON p.instance_id=i.id
 		LEFT JOIN rentals r ON r.instance_id=p.instance_id AND r.status='active'
@@ -61,7 +71,7 @@ func (s *Server) listPool(w http.ResponseWriter, r *http.Request) error {
 	for rows.Next() {
 		var device poolDevice
 		if err := rows.Scan(&device.ID, &device.Name, &device.Index, &device.Host, &device.HostID, &device.State, &device.Ready,
-			&device.AutoDiscovered, &device.RentalID, &device.Tenant, &device.EndsAt); err != nil {
+			&device.AutoDiscovered, &device.RentalID, &device.Tenant, &device.EndsAt, &device.DeviceState, &device.FaultKind, &device.LastFault, &device.FaultAt, &device.RecoveredAt, &device.Reserved); err != nil {
 			return err
 		}
 		result = append(result, device)
@@ -176,6 +186,14 @@ func (s *Server) issueRental(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	created := rental{ID: id(), InstanceID: body.InstanceID, TenantID: body.TenantID}
 	if err := s.adminWrite(r, func(tx pgx.Tx, actor user) error {
+		if body.InstanceID == "auto" {
+			key, err := s.allocateDevice(ctx, tx)
+			if err != nil {
+				return err
+			}
+			body.InstanceID = key
+			created.InstanceID = key
+		}
 		state, ready, err := lockPoolDevice(ctx, tx, body.InstanceID)
 		if err != nil {
 			return err
@@ -185,6 +203,15 @@ func (s *Server) issueRental(w http.ResponseWriter, r *http.Request) error {
 		}
 		if !ready {
 			return fail(409, "主机或 ADB 实例暂不可用")
+		}
+		var hostID string
+		var busy bool
+		if err := tx.QueryRow(ctx, `SELECT i.host_id,EXISTS(SELECT 1 FROM instance_power_tasks t WHERE t.instance_id=i.id AND t.status IN ('queued','running'))
+ OR EXISTS(SELECT 1 FROM host_jobs j WHERE j.host_id=i.host_id AND j.status IN ('queued','running')) FROM instances i WHERE i.id=$1`, body.InstanceID).Scan(&hostID, &busy); err != nil {
+			return err
+		}
+		if busy || s.agentUpdating(hostID, time.Now()) {
+			return fail(409, "主机有任务正在执行，请稍后再试")
 		}
 		if err := tx.QueryRow(ctx, `SELECT username FROM users WHERE id=$1 AND role='tenant' AND enabled FOR SHARE`, body.TenantID).
 			Scan(&created.TenantName); err != nil {
@@ -239,7 +266,7 @@ func (s *Server) updateRentalDeadline(w http.ResponseWriter, r *http.Request) er
 		var oldEnd, now time.Time
 		err := tx.QueryRow(ctx, `SELECT r.instance_id,r.tenant_id,r.status,p.state,r.ends_at,clock_timestamp()
 			FROM rentals r JOIN rental_pool p ON p.instance_id=r.instance_id
-			WHERE r.id=$1 FOR UPDATE OF p,r`, key).Scan(&instance, &tenant, &status, &poolState, &oldEnd, &now)
+			WHERE r.id=$1 AND NOT EXISTS(SELECT 1 FROM instances i JOIN hosts h ON h.id=i.host_id WHERE i.id=r.instance_id AND h.template_identity IS NOT NULL AND i.vm_index='0') FOR UPDATE OF p,r`, key).Scan(&instance, &tenant, &status, &poolState, &oldEnd, &now)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fail(404, "租约不可用")
 		}
@@ -284,8 +311,8 @@ func (s *Server) listRentals(w http.ResponseWriter, r *http.Request) error {
 	if account.Role != "tenant" {
 		return fail(403, "需要租户账号")
 	}
-	rows, err := s.db.Query(r.Context(), `SELECT r.id,r.instance_id,i.name,i.vm_index,r.starts_at,r.ends_at
-		FROM rentals r JOIN instances i ON i.id=r.instance_id
+	rows, err := s.db.Query(r.Context(), `SELECT r.id,r.instance_id,i.name,i.vm_index,r.starts_at,r.ends_at,(h.template_identity IS NOT NULL AND i.vm_index='0')
+		FROM rentals r JOIN instances i ON i.id=r.instance_id JOIN hosts h ON h.id=i.host_id
 		WHERE r.tenant_id=$1 AND r.status='active' AND r.ends_at>statement_timestamp() ORDER BY r.ends_at`, account.ID)
 	if err != nil {
 		return err
@@ -295,7 +322,7 @@ func (s *Server) listRentals(w http.ResponseWriter, r *http.Request) error {
 	for rows.Next() {
 		var entry rental
 		entry.TenantID, entry.TenantName = account.ID, account.Username
-		if err := rows.Scan(&entry.ID, &entry.InstanceID, &entry.InstanceName, &entry.InstanceIndex, &entry.StartsAt, &entry.EndsAt); err != nil {
+		if err := rows.Scan(&entry.ID, &entry.InstanceID, &entry.InstanceName, &entry.InstanceIndex, &entry.StartsAt, &entry.EndsAt, &entry.Reserved); err != nil {
 			return err
 		}
 		result = append(result, entry)
@@ -323,7 +350,8 @@ func (s *Server) returnRental(w http.ResponseWriter, r *http.Request) error {
 	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var state string
 		err := tx.QueryRow(ctx, `SELECT instance_id,status FROM rentals
-			WHERE id=$1 AND ($2='admin' OR tenant_id=$3)`, key, actor.Role, actor.ID).Scan(&device, &state)
+			WHERE id=$1 AND ($2='admin' OR tenant_id=$3)
+ AND NOT EXISTS(SELECT 1 FROM instances i JOIN hosts h ON h.id=i.host_id WHERE i.id=rentals.instance_id AND h.template_identity IS NOT NULL AND i.vm_index='0')`, key, actor.Role, actor.ID).Scan(&device, &state)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fail(404, "租约不可用")
 		}

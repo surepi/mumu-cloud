@@ -55,7 +55,7 @@ func NewMuMu(cfg Config) (*MuMu, error) {
 		return nil, fmt.Errorf("local_mumu 配置使用 local_instances")
 	}
 	for alias, path := range cfg.Templates {
-		if !safeID.MatchString(alias) || !filepath.IsAbs(path) || !strings.EqualFold(filepath.Ext(path), ".mumudata") {
+		if strings.HasPrefix(alias, "clone-0-") || !safeID.MatchString(alias) || !filepath.IsAbs(path) || !strings.EqualFold(filepath.Ext(path), ".mumudata") {
 			return nil, fmt.Errorf("templates 需要合法别名和 .mumudata 的绝对路径")
 		}
 	}
@@ -128,13 +128,14 @@ func (m *MuMu) Discover(ctx context.Context) ([]Device, error) {
 		return nil, err
 	}
 	checked, err := m.ADB.discover(ctx, devices)
-	if err == nil || !m.cfg.AutoDiscover || ctx.Err() != nil {
+	if err == nil || ctx.Err() != nil {
 		return checked, err
 	}
 	slog.Warn("ADB 检查失败，保留 MuMu 清单", "error", err)
 	for i := range devices {
 		if devices[i].State == "ready" {
 			devices[i].State = "unknown"
+			devices[i].fault = faultText("本机 5037 检查失败，" + err.Error())
 		}
 	}
 	return devices, nil

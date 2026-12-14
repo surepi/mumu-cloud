@@ -65,6 +65,7 @@ type Device struct {
 	localTitle      string
 	bindingIdentity string
 	autoDiscovered  bool
+	fault           string
 }
 
 type ADB struct {
@@ -148,8 +149,8 @@ func (adb *ADB) Start(ctx context.Context) error {
 	}
 	adb.lock = lock
 	if adb.cfg.Mode == "local_mumu" {
-		// Reuse the local server with MuMu's bundled ADB client.
-		adb.env = append(adb.env, "ADB_SERVER_SOCKET=tcp:127.0.0.1:5037")
+		// Use ADB's default local 5037 socket. Some MuMu clients treat an
+		// explicit 127.0.0.1 socket as remote and refuse to start the daemon.
 		return nil
 	}
 	dir, err := os.MkdirTemp("", "mumu-go-adb-")

@@ -20,6 +20,8 @@ let tenants = [];
 let agentHosts = new Map();
 let hostVersion = 0;
 let hostSignature = "";
+let shopSignature = "";
+let shopVersion = 0;
 
 function element(tag, text, css) {
   const node = document.createElement(tag);
@@ -111,6 +113,12 @@ function timeLabel(timestamp) {
 function showSession(next) {
   if (user && !next) closeAll();
   user = next;
+  shopSignature = "";
+  hostSignature = "";
+  for (const id of ["adminOrders", "adminPlans", "monthlyCard", "myOrders", "stockTable", "faultTable"]) {
+    byId(id).replaceChildren();
+  }
+  byId("planForm").reset();
   selectedViewer = null;
   page = 1;
   if (!user && byId("tokenDialog").open) byId("tokenDialog").close();
@@ -219,7 +227,11 @@ async function loadDevices() {
     currentUser.role === "tenant" ? request("/rentals").then((response) => response.json()) : Promise.resolve(null),
   ]);
   if (version !== deviceVersion || currentUser !== user || tab !== "devices") return;
-  if (rentals) renderMyRentals(rentals);
+  if (rentals) {
+    renderMyRentals(rentals);
+    loadShop(rentals).catch(handleError);
+    if (version !== deviceVersion || currentUser !== user || tab !== "devices") return;
+  }
   const pages = Math.max(1, Math.ceil(data.total / pageSize));
   if (page > pages) {
     page = pages;
@@ -466,7 +478,7 @@ async function loadHosts() {
   const signature = JSON.stringify(hosts);
   if (signature === hostSignature) return;
   hostSignature = signature;
-  table(byId("hosts"), ["主机", "状态", "最近在线", "资源", "任务", "操作"], hosts.map(host => {
+  table(byId("hosts"), ["主机", "状态", "最近在线", "Agent 更新", "资源", "任务", "操作"], hosts.map(host => {
     const controls = element("span");
     const base = "/admin/hosts/" + host.id;
     const busy = ["queued", "running"].includes(host.job_status);
@@ -486,7 +498,7 @@ async function loadHosts() {
         await loadHosts();
       }));
     }
-    if (host.online && host.ops?.templates?.length) {
+    if (host.online && availableTemplates(host).length) {
       const create = action("模板创建", "secondary", () => showProvision(host));
       create.disabled = busy;
       controls.append(create);
@@ -509,8 +521,34 @@ async function loadHosts() {
     const status = !host.enabled ? "已撤销" : !host.online ? "离线" : host.discovery_ok ? "在线" : "发现失败";
     const statusStyle = status === "在线" ? "ok" : host.enabled ? "warn" : "";
     const job = host.job_status ? `${hostActions[host.job_kind]} · ${powerStatuses[host.job_status]}${host.job_detail ? " · " + host.job_detail : ""}` : "—";
-    return [host.name, badge(status, statusStyle), timeLabel(host.last_seen), hostResources(host.ops?.metrics), job, controls];
+    return [host.name, badge(status, statusStyle), timeLabel(host.last_seen), updatePanel(host), hostResources(host.ops?.metrics), job, controls];
   }), "还没有登记 Windows 主机");
+}
+
+function updatePanel(host) {
+  const panel = element("div", null, "agent-update");
+  const labels = {current: "已是最新", ahead: "高于发布版", pending: "待更新", checking: "等待检查",
+    updating: "更新中", failed: "更新失败", unknown: "版本未知"};
+  const state = host.update_state;
+  const line = element("div");
+  line.append(badge(labels[state] || "版本未知", state === "current" ? "ok" : ["failed", "pending"].includes(state) ? "warn" : ""),
+    document.createTextNode("  当前 " + (host.version || "—") + " · 最新 " + (host.latest_version || "—")));
+  panel.append(line, element("small", "最近更新  " + dateTimeLabel(host.version_changed_at)),
+    element("small", "最近检查  " + dateTimeLabel(host.update_checked_at)));
+  if (host.update_detail) panel.append(element("small", host.update_detail, "error"));
+  if (host.enabled && host.manual_update) {
+    const button = action("立即检查更新", "secondary", async () => {
+      if (!window.confirm("现在检查更新？有新版时将在主机空闲后安装，Agent 会短暂重启。")) return;
+      await request("/admin/hosts/" + host.id + "/check-update", {method: "POST"});
+      showNotice("已请求检查更新，请留意最近检查时间和版本。");
+      await loadHosts();
+    });
+    button.disabled = !host.online || !host.latest_version || ["checking", "updating"].includes(state);
+    panel.append(button);
+  } else if (host.enabled && host.version) {
+    panel.append(element("small", "等待定时检查，手动检查需要 Windows Agent 0.7.1 或更高版本"));
+  }
+  return panel;
 }
 
 function hostResources(metrics) {
@@ -527,10 +565,18 @@ function showProvision(host, instance) {
   const form = byId("provisionForm");
   form.elements.host_id.value = host.id;
   form.elements.replace_instance_id.value = instance?.id || "";
-  choices(form.elements.template, "选择干净模板", host.ops.templates.map(name => [name, name]));
+  choices(form.elements.template, "选择干净模板", availableTemplates(host).map(name => [name, templateName(name)]));
   byId("provisionHeading").textContent = instance ? "从模板重建实例" : "从模板创建实例";
   byId("provisionTarget").textContent = instance ? `${host.name} · #${instance.vm_index} ${instance.name}` : host.name;
   byId("provisionDialog").showModal();
+}
+
+function availableTemplates(host) {
+  return (host?.ops?.templates || []).filter(name => !name.startsWith("clone-0-") || host.template_ready);
+}
+
+function templateName(name) {
+  return name.startsWith("clone-0-") ? "0 号模板" : name;
 }
 
 async function loadGrants() {
@@ -586,22 +632,25 @@ async function loadRentalPool() {
   const version = ++poolVersion;
   const devices = await (await request("/admin/rental-pool")).json();
   if (currentUser !== user || tab !== "admin" || version !== poolVersion) return;
+  renderInventory(devices);
+  loadShop().catch(handleError);
+  if (currentUser !== user || tab !== "admin" || version !== poolVersion) return;
   const enrollForm = byId("enrollForm");
   const issueForm = byId("issueRentalForm");
   choices(enrollForm.elements.instance_id, "选择要加入的实例",
-    devices.filter((device) => device.state === "unlisted").map(deviceChoice));
+    devices.filter((device) => device.state === "unlisted" && !device.reserved).map(deviceChoice));
   choices(issueForm.elements.instance_id, "选择空闲实例",
-    devices.filter((device) => device.state === "available" && device.ready).map(deviceChoice));
+    [["auto", "跨主机自动分配"], ...devices.filter((device) => device.state === "available" && device.ready).map(deviceChoice)]);
   choices(issueForm.elements.tenant_id, "选择租户", tenants.map((tenant) => [tenant.id, tenant.username]));
-  const visible = devices.filter((device) => device.state !== "unlisted" || device.auto_discovered);
-  const signature = JSON.stringify([visible, Array.from(agentHosts.values()).map(h => [h.id, h.online, h.ops?.templates, h.job_status])]);
+  const visible = devices.filter((device) => device.state !== "unlisted" || device.auto_discovered || device.reserved);
+  const signature = JSON.stringify([visible, Array.from(agentHosts.values()).map(h => [h.id, h.online, h.ops?.templates, h.job_status, h.template_ready, h.discovery_ok])]);
   if (signature === poolSignature) return;
   poolSignature = signature;
   const labels = {unlisted: "待分配", cleaning: "待清理", available: "空闲", leased: "已出租", retired: "已退役"};
   table(byId("rentalPoolTable"), ["实例", "主机", "编号", "状态", "租户", "到期时间", "操作"],
     visible.map((device) => {
       let control = "—";
-      if (device.state === "cleaning") {
+      if (device.state === "cleaning" && !device.reserved) {
         control = element("span");
         const cleaned = action("确认清理并回池", "secondary", async () => {
           if (!window.confirm("确认这台实例已经清理并恢复到可交付状态？")) return;
@@ -611,12 +660,12 @@ async function loadRentalPool() {
         cleaned.disabled = !device.ready;
         control.append(cleaned);
         const host = agentHosts.get(device.host_id);
-        if (host?.online && host.ops?.templates?.length) {
+        if (host?.online && availableTemplates(host).length) {
           const rebuild = action("模板重建", "quiet", () => showProvision(host, device));
           rebuild.disabled = ["queued", "running"].includes(host.job_status);
           control.append(rebuild);
         }
-      } else if (device.rental_id) {
+      } else if (device.rental_id && !device.reserved) {
         control = element("span");
         control.append(action("修改到期时间", "secondary", () => showDeadlineEditor(device)),
           action("结束租约", "quiet danger", async () => {
@@ -625,9 +674,10 @@ async function loadRentalPool() {
             await loadRentalPool();
           }));
       }
-      const label = labels[device.state] || device.state;
+      const label = device.reserved ? (device.rental_id ? "到期转模板" : "模板专用") : labels[device.state] || device.state;
+      const health = healthLabel(device);
       return [device.name, device.host_name, device.vm_index,
-        badge(label + (device.ready || device.state === "retired" ? "" : " · ADB 不可用"), device.ready && device.state === "available" ? "ok" : "warn"),
+        badge([label, health].filter(Boolean).join(" · "), isFault(device) ? "warn" : device.ready ? "ok" : ""),
         device.tenant, dateTimeLabel(device.ends_at), control];
     }), "还没有入池实例");
 }
@@ -643,13 +693,162 @@ function showDeadlineEditor(device) {
   if (!dialog.open) dialog.showModal();
 }
 
+const faultLabels = {unknown: "状态未知", adb_device: "实例 ADB 异常", adb_server: "主机 ADB 5037 异常", capture: "画面采集失败"};
+
+function healthLabel(device) {
+  const host = agentHosts.get(device.host_id);
+  if (device.state === "retired") return "";
+  if (!host?.online) return "主机离线";
+  if (!host.discovery_ok) return "主机扫描失败";
+  if (device.device_state === "stopped") return "已关机";
+  if (device.device_state === "starting") return "启动中";
+  if (device.device_state === "missing") return "未发现";
+  if (device.fault_at && !device.recovered_at) return faultLabels[device.fault_kind] || "异常";
+  return device.device_state === "unknown" ? "状态未知" : "";
+}
+
+function isFault(device) {
+  return !["", "已关机", "启动中"].includes(healthLabel(device));
+}
+
+function recycleControl(host) {
+  const template = host.recycle_template;
+  if (template) {
+    return action("关闭回收 · " + templateName(template), "secondary", () => setRecycle(host, ""));
+  }
+  const allowed = availableTemplates(host).filter(name => host.tested_templates?.includes(name));
+  if (!allowed.length) {
+    if (host.ops?.templates?.some(name => name.startsWith("clone-0-")) && !host.template_ready) {
+      return "等待 0 号租约结束并停机";
+    }
+    return availableTemplates(host).length ? "先用专用实例完成模板重建" : "未登记模板";
+  }
+  const buttons = element("span");
+  for (const name of allowed) {
+    buttons.append(action("启用回收 · " + templateName(name), "secondary", () => setRecycle(host, name)));
+  }
+  return buttons;
+}
+
+async function setRecycle(host, template) {
+  if (template && !window.confirm("确认模板已清理并通过测试？开启后，将自动替换此主机上后续到期并成功停机的租用实例。")) return;
+  await request("/admin/hosts/" + host.id + "/recycle", {method: "PUT", body: {template}});
+  await loadHosts();
+  await loadRentalPool();
+}
+
+function renderInventory(devices) {
+  const rows = Array.from(agentHosts.values(), host => {
+    const stock = devices.filter(device => device.host_id === host.id);
+    const count = state => stock.filter(device => device.state === state && !device.reserved).length;
+    return [host.name, stock.filter(device => device.state === "available" && device.ready).length,
+      stock.filter(device => device.state === "leased").length, count("cleaning"),
+      stock.filter(isFault).length, recycleControl(host)];
+  });
+  table(byId("stockTable"), ["主机", "可分配", "出租中", "待清理", "故障", "到期自动回收"], rows, "暂无主机");
+  const events = devices.filter(device => device.fault_at || isFault(device))
+    .sort((a, b) => Number(isFault(b)) - Number(isFault(a)) || (b.fault_at || "").localeCompare(a.fault_at || ""));
+  const active = events.filter(isFault).length;
+  byId("incidents").querySelector("summary").textContent = "故障与恢复记录 · 当前 " + active + " 台异常";
+  table(byId("faultTable"), ["主机", "实例", "当前状态", "最近错误", "最后出现", "恢复时间"], events.map(device => [
+    device.host_name, "#" + device.vm_index + " " + device.name,
+    badge(healthLabel(device) || (device.state === "retired" ? "已退役" : "已恢复"), isFault(device) ? "warn" : ""),
+    element("span", device.last_fault ? faultLabels[device.fault_kind] + " · " + device.last_fault : "—", "fault-detail"),
+    dateTimeLabel(device.fault_at), dateTimeLabel(device.recovered_at),
+  ]), "暂时没有异常记录");
+}
+
+function money(cents) {
+  return "¥" + (cents / 100).toFixed(2);
+}
+
+async function loadShop(rentals = []) {
+  const current = user;
+  const version = ++shopVersion;
+  const data = await (await request("/shop")).json();
+  if (version !== shopVersion || current !== user || tab !== (user.role === "admin" ? "admin" : "devices")) return;
+  const signature = JSON.stringify([data, rentals]);
+  if (signature === shopSignature) return;
+  shopSignature = signature;
+  const admin = current.role === "admin";
+  const plan = data.plans.find(item => item.enabled);
+  if (admin) {
+    table(byId("adminPlans"), ["30 天月卡", "收款说明", "销售状态"], data.plans.map(item => [
+      money(item.cents), element("span", item.instructions, "fault-detail"),
+      action(item.enabled ? "下架" : "重新上架", "secondary", async () => {
+        await request("/admin/plans/" + item.id, {method: "PUT", body: {enabled: !item.enabled}});
+        await loadShop();
+      }),
+    ]), "填写金额和收款方式后即可发布月卡");
+  } else {
+    const card = byId("monthlyCard");
+    card.replaceChildren();
+    if (plan) {
+      card.append(element("strong", "30 天月卡 · " + money(plan.cents)));
+      const target = element("select");
+      target.setAttribute("aria-label", "购买或续费");
+      choices(target, "新购一台云手机", rentals.filter(rental => !rental.reserved)
+        .map(rental => [rental.id, "续费 #" + rental.vm_index + " " + rental.instance_name]));
+      const keys = new Map();
+      card.append(target, action("提交订单", "primary", async () => {
+        const renew = target.value;
+        if (!window.confirm((renew ? "为所选实例续费" : "新购一台云手机") + " 30 天，金额 " + money(plan.cents) + "，确认下单？")) return;
+        if (!keys.has(renew)) keys.set(renew, crypto.randomUUID().replaceAll("-", ""));
+        await request("/orders", {method: "POST", body: {plan_id: plan.id, renew_id: renew, request_id: keys.get(renew)}});
+        await loadDevices();
+      }));
+    } else {
+      card.append(element("span", "月卡暂未上架", "subtitle"));
+    }
+  }
+  const columns = ["订单号", "月卡", "金额", "状态", "下单时间", "付款与操作"];
+  if (admin) columns.unshift("租户");
+  table(byId(admin ? "adminOrders" : "myOrders"), columns, data.orders.map(order => {
+    const status = order.confirmed_at ? "已开通" : order.cancelled_at ? "已取消" : "待确认收款";
+    const actions = element("span");
+    if (!order.confirmed_at && !order.cancelled_at) {
+      if (admin) {
+        actions.append(action("确认到账", "secondary", async () => {
+          const receipt = window.prompt("请核对 " + order.username + " 的 " + money(order.cents) + " 已到账，输入唯一交易流水号");
+          if (!receipt?.trim()) return;
+          await request("/admin/orders/" + order.id + "/confirm", {method: "POST", body: {receipt}});
+          await loadAdmin();
+        }));
+      } else {
+        actions.append(element("span", order.instructions + "。付款请备注订单号，管理员确认后开通。新购订单不预留库存，付款前请核实库存。", "fault-detail"));
+      }
+      actions.append(action("取消订单", "quiet", async () => {
+        if (!window.confirm("确认此订单未付款并取消？")) return;
+        await request("/orders/" + order.id + "/cancel", {method: "POST"});
+        if (admin) await loadShop();
+        else await loadDevices();
+      }));
+    }
+    if (admin && order.receipt) actions.append(element("span", order.receipt, "fault-detail"));
+    const kind = order.renew_id ? "续费" : "新购";
+    const row = [order.id, kind + (order.vm_index != null ? " #" + order.vm_index : ""),
+      money(order.cents), badge(status, order.confirmed_at ? "ok" : ""), dateTimeLabel(order.created_at), actions];
+    if (admin) row.unshift(order.username);
+    return row;
+  }), "暂无月卡订单");
+}
+
+submit("planForm", async (form, body) => {
+  const cents = Math.round(Number(body.price) * 100);
+  if (!window.confirm("发布 30 天月卡 " + money(cents) + "？已有月卡会自动下架。")) return;
+  await request("/admin/plans", {method: "POST", body: {cents, instructions: body.instructions}});
+  form.reset();
+  await loadShop();
+});
+
+
 function renderMyRentals(rentals) {
   const signature = JSON.stringify(rentals);
   if (signature === rentalSignature) return;
   rentalSignature = signature;
   table(byId("myRentalsTable"), ["实例", "编号", "开始时间", "到期时间", "操作"], rentals.map((rental) => [
     rental.instance_name, rental.vm_index, dateTimeLabel(rental.starts_at), dateTimeLabel(rental.ends_at),
-    action("归还实例", "quiet danger", async () => {
+    rental.reserved ? "到期后转为模板，不可续费" : action("归还实例", "quiet danger", async () => {
       if (!window.confirm("归还后将立即结束该实例的预览。确认归还？")) return;
       await request("/rentals/" + rental.id + "/return", {method: "POST"});
       if (previews.has(rental.instance_id)) closePreview(rental.instance_id);

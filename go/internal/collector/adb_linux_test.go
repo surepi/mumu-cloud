@@ -9,6 +9,7 @@ import (
 )
 
 func TestLocalDiscoveryRecoversAfterADBServerStops(t *testing.T) {
+	t.Setenv("ADB_SERVER_SOCKET", "tcp:127.0.0.1:5037")
 	dir := t.TempDir()
 	tool := filepath.Join(dir, "mumu-tool")
 	script := `#!/bin/sh
@@ -30,7 +31,9 @@ case "$1" in
       printf '127.0.0.1:20101\toffline\n'
     fi
     ;;
-  start-server) touch server ;;
+  start-server)
+    test -z "${ADB_SERVER_SOCKET:-}"
+    touch server ;;
   disconnect)
     test "$2" = '127.0.0.1:20101'
     touch disconnected
