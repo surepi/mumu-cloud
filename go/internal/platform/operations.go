@@ -85,6 +85,7 @@ func (s *Server) queueRebuilds(ctx context.Context) error {
  AND (h.recycle_template NOT LIKE 'clone-0-%' OR EXISTS(SELECT 1 FROM instances z WHERE z.host_id=h.id
  AND z.local_id='win-0' AND z.vm_index='0' AND z.binding_identity=h.template_identity AND z.state='stopped'
  AND 'clone-0-'||z.binding_identity=h.recycle_template AND NOT EXISTS(SELECT 1 FROM rentals a WHERE a.instance_id=z.id AND a.status='active')))
+ AND NOT EXISTS(SELECT 1 FROM instance_maintenance m WHERE m.instance_id=i.id AND m.ended_at IS NULL)
  AND r.status='expired' AND r.closed_at>=h.recycle_since AND r.shutdown_identity=i.binding_identity
  AND (h.template_identity IS NULL OR i.vm_index<>'0') AND p.state='cleaning' AND i.state='stopped' AND i.last_seen>=t.finished_at
  AND t.source='expiry' AND t.status='succeeded' AND t.action='shutdown'

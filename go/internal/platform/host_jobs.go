@@ -78,7 +78,7 @@ func (s *Server) queueHostJob(w http.ResponseWriter, r *http.Request) error {
 			}
 			if body.Replace != "" {
 				err := tx.QueryRow(ctx, `SELECT i.binding_identity FROM rental_pool p JOIN instances i ON i.id=p.instance_id
-					WHERE i.id=$1 AND i.host_id=$2 AND p.state='cleaning' AND NOT (i.vm_index='0' AND EXISTS(SELECT 1 FROM hosts WHERE id=$2 AND template_identity IS NOT NULL)) FOR UPDATE OF p`, body.Replace, host).Scan(&identity)
+					WHERE i.id=$1 AND i.host_id=$2 AND p.state='cleaning' AND NOT EXISTS(SELECT 1 FROM instance_maintenance m WHERE m.instance_id=i.id AND m.ended_at IS NULL) AND NOT (i.vm_index='0' AND EXISTS(SELECT 1 FROM hosts WHERE id=$2 AND template_identity IS NOT NULL)) FOR UPDATE OF p`, body.Replace, host).Scan(&identity)
 				if errors.Is(err, pgx.ErrNoRows) || (err == nil && identity == nil) {
 					return fail(409, "需要同一主机上已绑定的待清理实例")
 				}
@@ -177,7 +177,7 @@ func (s *Server) claimHostJob(w http.ResponseWriter, r *http.Request) error {
  AND (j.expiry_rental IS NULL OR (i.state='stopped' AND h.recycle_template=j.template AND h.auto_shutdown))
  AND ((j.kind='provision' AND h.agent_info->'templates' ? j.template AND
 			    (j.replacing_id IS NULL OR (i.binding_identity=j.replacing_identity AND EXISTS (
-					SELECT 1 FROM rental_pool p WHERE p.instance_id=i.id AND p.state='cleaning'))))
+					SELECT 1 FROM rental_pool p WHERE p.instance_id=i.id AND p.state='cleaning' AND NOT EXISTS(SELECT 1 FROM instance_maintenance m WHERE m.instance_id=i.id AND m.ended_at IS NULL)))))
 			    OR (j.kind IN ('shutdown','restart') AND h.agent_info->>'power'='true'))
 			ORDER BY j.requested_at,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED`,
 			host.ID, data.RunID, time.Now().Add(-hostJobQueueTTL)).

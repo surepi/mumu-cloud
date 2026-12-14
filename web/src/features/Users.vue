@@ -6,12 +6,14 @@ import type { User, Listing } from '../api/types'
 import Modal from '../shared/Modal.vue'
 import Page from '../shared/Page.vue'
 import Pager from '../shared/Pager.vue'
+import TenantDetail from './TenantDetail.vue'
 const { busy, run } = useAction()
 const adding = ref(false),
   username = ref(''),
   password = ref(''),
   role = ref('tenant'),
   page = ref(1),
+  tenant = ref<User>(),
   viewer = ref<User>()
 const { data, error, pending, refresh } = useData(async (signal) => {
   const id = viewer.value?.id
@@ -113,6 +115,7 @@ function manage(u: User) {
             </td>
             <td>
               <div class="actions">
+                <button v-if="u.role === 'tenant'" class="link" @click="tenant = u">租户详情</button>
                 <button v-if="u.role === 'viewer'" class="link" @click="manage(u)">实例授权</button>
                 <button :class="{ danger: u.enabled }" :disabled="busy" @click="toggle(u)">
                   {{ u.enabled ? '停用' : '启用' }}
@@ -125,6 +128,7 @@ function manage(u: User) {
       <p v-if="!data?.users.length" class="empty">暂无租户或观看者</p>
     </div>
   </Page>
+  <TenantDetail v-if="tenant" :key="tenant.id" :tenant="tenant" @close="tenant = undefined" />
   <Modal v-if="adding" title="添加账号" :busy="busy" @close="close">
     <form class="stack" @submit.prevent="create">
       <label>

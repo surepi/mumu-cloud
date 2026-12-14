@@ -47,6 +47,9 @@ export interface Rental {
   ends_at: string
 }
 export interface Stock extends Named {
+  maintenance_reason?: string
+  maintenance_by?: string | null
+  maintenance_at?: string | null
   host_name: string
   host_id: string
   vm_index: string

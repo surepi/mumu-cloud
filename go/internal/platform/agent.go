@@ -171,6 +171,13 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 				key = id()
 				ids[item.Local] = key
 			}
+			// Older Agents can report the local socket teardown after the last viewer left.
+			if body.Video && item.State == "ready" && item.Capture == "error" &&
+				strings.HasPrefix(item.Fault, "read tcp 127.0.0.1:") && strings.HasSuffix(item.Fault, ": use of closed network connection") {
+				if task := s.run.captures[key]; task == nil || !task.issuedUntil.After(now) {
+					item.Capture, item.Fault = "idle", ""
+				}
+			}
 			kind, detail := instanceFault(item)
 			if item.State == "unknown" && item.Fault == "" && strings.HasPrefix(body.Version, "go-0.6.") {
 				kind, detail = "unknown", "旧版 Agent 未上报异常原因"

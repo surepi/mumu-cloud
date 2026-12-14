@@ -23,12 +23,15 @@ type rental struct {
 }
 
 type poolDevice struct {
-	Reserved    bool       `json:"reserved"`
-	DeviceState string     `json:"device_state"`
-	FaultKind   string     `json:"fault_kind"`
-	LastFault   string     `json:"last_fault"`
-	FaultAt     *time.Time `json:"fault_at"`
-	RecoveredAt *time.Time `json:"recovered_at"`
+	Maintenance   string     `json:"maintenance_reason"`
+	MaintenanceBy *string    `json:"maintenance_by"`
+	MaintenanceAt *time.Time `json:"maintenance_at"`
+	Reserved      bool       `json:"reserved"`
+	DeviceState   string     `json:"device_state"`
+	FaultKind     string     `json:"fault_kind"`
+	LastFault     string     `json:"last_fault"`
+	FaultAt       *time.Time `json:"fault_at"`
+	RecoveredAt   *time.Time `json:"recovered_at"`
 
 	ID             string     `json:"id"`
 	Name           string     `json:"name"`
@@ -44,7 +47,7 @@ type poolDevice struct {
 }
 
 func readySQL(cutoff string) string {
-	return `COALESCE(i.state='ready' AND (h.template_identity IS NULL OR i.vm_index<>'0') AND (i.fault_at IS NULL OR i.recovered_at IS NOT NULL) AND h.discovery_ok AND h.token_hash IS NOT NULL AND h.last_seen>` + cutoff + `
+	return `COALESCE(i.state='ready' AND NOT EXISTS (SELECT 1 FROM instance_maintenance m WHERE m.instance_id=i.id AND m.ended_at IS NULL) AND (h.template_identity IS NULL OR i.vm_index<>'0') AND (i.fault_at IS NULL OR i.recovered_at IS NOT NULL) AND h.discovery_ok AND h.token_hash IS NOT NULL AND h.last_seen>` + cutoff + `
 		AND (h.maintenance_until IS NULL OR h.maintenance_until<=clock_timestamp()),false)`
 }
 
@@ -55,8 +58,10 @@ func (s *Server) listPool(w http.ResponseWriter, r *http.Request) error {
 	rows, err := s.db.Query(r.Context(), `
 		SELECT i.id,i.name,i.vm_index,h.name,h.id,COALESCE(p.state,'unlisted'),`+readySQL("$1")+`
  AND NOT EXISTS(SELECT 1 FROM instance_power_tasks t WHERE t.instance_id=i.id AND t.status IN ('queued','running'))
- AND NOT EXISTS(SELECT 1 FROM host_jobs j WHERE j.host_id=i.host_id AND j.status IN ('queued','running')),i.auto_discovered,r.id,u.username,r.ends_at,i.state,i.fault_kind,i.last_fault,i.fault_at,i.recovered_at,(h.template_identity IS NOT NULL AND i.vm_index='0')
-		FROM instances i JOIN hosts h ON h.id=i.host_id
+ AND NOT EXISTS(SELECT 1 FROM host_jobs j WHERE j.host_id=i.host_id AND j.status IN ('queued','running')),i.auto_discovered,r.id,u.username,r.ends_at,i.state,i.fault_kind,i.last_fault,i.fault_at,i.recovered_at,(h.template_identity IS NOT NULL AND i.vm_index='0'),COALESCE(m.reason,''),operator.username,m.started_at
+ FROM instances i JOIN hosts h ON h.id=i.host_id
+ LEFT JOIN instance_maintenance m ON m.instance_id=i.id AND m.ended_at IS NULL
+ LEFT JOIN users operator ON operator.id=m.started_by
 		LEFT JOIN rental_pool p ON p.instance_id=i.id
 		LEFT JOIN rentals r ON r.instance_id=p.instance_id AND r.status='active'
 		LEFT JOIN users u ON u.id=r.tenant_id
@@ -71,7 +76,7 @@ func (s *Server) listPool(w http.ResponseWriter, r *http.Request) error {
 	for rows.Next() {
 		var device poolDevice
 		if err := rows.Scan(&device.ID, &device.Name, &device.Index, &device.Host, &device.HostID, &device.State, &device.Ready,
-			&device.AutoDiscovered, &device.RentalID, &device.Tenant, &device.EndsAt, &device.DeviceState, &device.FaultKind, &device.LastFault, &device.FaultAt, &device.RecoveredAt, &device.Reserved); err != nil {
+			&device.AutoDiscovered, &device.RentalID, &device.Tenant, &device.EndsAt, &device.DeviceState, &device.FaultKind, &device.LastFault, &device.FaultAt, &device.RecoveredAt, &device.Reserved, &device.Maintenance, &device.MaintenanceBy, &device.MaintenanceAt); err != nil {
 			return err
 		}
 		result = append(result, device)
@@ -186,33 +191,11 @@ func (s *Server) issueRental(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	created := rental{ID: id(), InstanceID: body.InstanceID, TenantID: body.TenantID}
 	if err := s.adminWrite(r, func(tx pgx.Tx, actor user) error {
-		if body.InstanceID == "auto" {
-			key, err := s.allocateDevice(ctx, tx)
-			if err != nil {
-				return err
-			}
-			body.InstanceID = key
-			created.InstanceID = key
-		}
-		state, ready, err := lockPoolDevice(ctx, tx, body.InstanceID)
+		device, err := s.allocateDevice(ctx, tx, body.InstanceID)
 		if err != nil {
 			return err
 		}
-		if state != "available" {
-			return fail(409, "只有空闲实例可以发租")
-		}
-		if !ready {
-			return fail(409, "主机或 ADB 实例暂不可用")
-		}
-		var hostID string
-		var busy bool
-		if err := tx.QueryRow(ctx, `SELECT i.host_id,EXISTS(SELECT 1 FROM instance_power_tasks t WHERE t.instance_id=i.id AND t.status IN ('queued','running'))
- OR EXISTS(SELECT 1 FROM host_jobs j WHERE j.host_id=i.host_id AND j.status IN ('queued','running')) FROM instances i WHERE i.id=$1`, body.InstanceID).Scan(&hostID, &busy); err != nil {
-			return err
-		}
-		if busy || s.agentUpdating(hostID, time.Now()) {
-			return fail(409, "主机有任务正在执行，请稍后再试")
-		}
+		created.InstanceID = device
 		if err := tx.QueryRow(ctx, `SELECT username FROM users WHERE id=$1 AND role='tenant' AND enabled FOR SHARE`, body.TenantID).
 			Scan(&created.TenantName); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -228,18 +211,18 @@ func (s *Server) issueRental(w http.ResponseWriter, r *http.Request) error {
 			return fail(422, "到期时间必须在将来")
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO rentals(id,instance_id,tenant_id,starts_at,ends_at) VALUES($1,$2,$3,$4,$5)`,
-			created.ID, body.InstanceID, body.TenantID, created.StartsAt, created.EndsAt); err != nil {
+			created.ID, created.InstanceID, body.TenantID, created.StartsAt, created.EndsAt); err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 				return fail(409, "该实例已有生效租约")
 			}
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE rental_pool SET state='leased',updated_at=statement_timestamp() WHERE instance_id=$1`, body.InstanceID); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE rental_pool SET state='leased',updated_at=statement_timestamp() WHERE instance_id=$1`, created.InstanceID); err != nil {
 			return err
 		}
 		return audit(ctx, tx, actor, "rental.issued", created.ID)
-	}, func() { s.endInstancePreviews(body.InstanceID) }); err != nil {
+	}, func() { s.endInstancePreviews(created.InstanceID) }); err != nil {
 		return err
 	}
 	writeJSON(w, 201, map[string]any{"id": created.ID, "instance_id": created.InstanceID,

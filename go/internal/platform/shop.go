@@ -13,7 +13,7 @@ import (
 )
 
 // Caller holds s.mu. The row lock also protects against another server allocating the same device.
-func (s *Server) allocateDevice(ctx context.Context, tx pgx.Tx) (string, error) {
+func (s *Server) allocateDevice(ctx context.Context, tx pgx.Tx, requested string) (string, error) {
 	updating := []string{}
 	for host, window := range s.agentUpdates {
 		if window.expires.After(time.Now()) {
@@ -22,13 +22,16 @@ func (s *Server) allocateDevice(ctx context.Context, tx pgx.Tx) (string, error) 
 	}
 	var key string
 	err := tx.QueryRow(ctx, `SELECT i.id FROM rental_pool p JOIN instances i ON i.id=p.instance_id JOIN hosts h ON h.id=i.host_id
- WHERE p.state='available' AND NOT(h.id=ANY($2::text[])) AND `+readySQL("$1")+`
+ WHERE ($3='auto' OR i.id=$3) AND p.state='available' AND NOT(h.id=ANY($2::text[])) AND `+readySQL("$1")+`
  AND NOT EXISTS(SELECT 1 FROM instance_power_tasks t WHERE t.instance_id=i.id AND t.status IN ('queued','running'))
  AND NOT EXISTS(SELECT 1 FROM host_jobs j WHERE j.host_id=h.id AND j.status IN ('queued','running'))
  ORDER BY (SELECT count(*) FROM rental_pool pool JOIN instances d ON d.id=pool.instance_id
  WHERE d.host_id=h.id AND pool.state='leased'),p.updated_at,i.id LIMIT 1 FOR UPDATE OF p SKIP LOCKED`,
-		time.Now().Add(-hostTTL), updating).Scan(&key)
+		time.Now().Add(-hostTTL), updating, requested).Scan(&key)
 	if errors.Is(err, pgx.ErrNoRows) {
+		if requested != "auto" {
+			return "", fail(409, "指定实例已被占用或暂不可用，请重新选择")
+		}
 		return "", fail(409, "暂时没有可分配的云手机，请稍后重试")
 	}
 	return key, err
@@ -162,7 +165,7 @@ func (s *Server) placeOrder(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		if body.Renew == "" {
-			if _, err := s.allocateDevice(ctx, tx); err != nil {
+			if _, err := s.allocateDevice(ctx, tx, "auto"); err != nil {
 				return err
 			}
 		}
@@ -214,10 +217,17 @@ func (s *Server) cancelOrder(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Server) confirmOrder(w http.ResponseWriter, r *http.Request) error {
 	var body struct {
-		Receipt string `json:"receipt"`
+		Receipt    string `json:"receipt"`
+		InstanceID string `json:"instance_id"`
 	}
 	if err := readJSON(w, r, 4096, &body); err != nil {
 		return err
+	}
+	if body.InstanceID == "" {
+		body.InstanceID = "auto"
+	}
+	if !short(body.InstanceID, 128) || !localID.MatchString(body.InstanceID) {
+		return fail(422, "实例编号无效")
 	}
 	body.Receipt = strings.TrimSpace(body.Receipt)
 	if !short(body.Receipt, 128) {
@@ -226,18 +236,25 @@ func (s *Server) confirmOrder(w http.ResponseWriter, r *http.Request) error {
 	ctx, key := r.Context(), r.PathValue("order")
 	var allocated string
 	err := s.adminWrite(r, func(tx pgx.Tx, actor user) error {
-		var tenant, renew, receipt string
+		var tenant, renew, receipt, assigned string
 		var days int
-		err := tx.QueryRow(ctx, `SELECT a.tenant_id,COALESCE(a.renew_id,''),COALESCE(a.receipt,''),p.days
+		err := tx.QueryRow(ctx, `SELECT a.tenant_id,COALESCE(a.renew_id,''),COALESCE(a.receipt,''),p.days,COALESCE(r.instance_id,'')
  FROM orders a JOIN plans p ON p.id=a.plan_id JOIN users u ON u.id=a.tenant_id
- WHERE a.id=$1 AND a.cancelled_at IS NULL AND u.enabled AND u.role='tenant' FOR UPDATE OF a,u`, key).Scan(&tenant, &renew, &receipt, &days)
+ LEFT JOIN rentals r ON r.id=a.rental_id
+ WHERE a.id=$1 AND a.cancelled_at IS NULL AND u.enabled AND u.role='tenant' FOR UPDATE OF a,u`, key).Scan(&tenant, &renew, &receipt, &days, &assigned)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fail(409, "订单已取消或租户不可用")
 		}
 		if err != nil {
 			return err
 		}
+		if renew != "" && body.InstanceID != "auto" {
+			return fail(409, "续费只能延长原实例租约")
+		}
 		if receipt != "" {
+			if body.InstanceID != "auto" && body.InstanceID != assigned {
+				return fail(409, "该订单已绑定其他实例")
+			}
 			if receipt == body.Receipt {
 				return nil
 			}
@@ -255,7 +272,7 @@ func (s *Server) confirmOrder(w http.ResponseWriter, r *http.Request) error {
 				return fail(409, "原租约已结束，请核实退款或重新下单")
 			}
 		} else {
-			allocated, err = s.allocateDevice(ctx, tx)
+			allocated, err = s.allocateDevice(ctx, tx, body.InstanceID)
 			if err != nil {
 				return err
 			}
@@ -268,7 +285,8 @@ func (s *Server) confirmOrder(w http.ResponseWriter, r *http.Request) error {
 				return err
 			}
 		}
-		_, err = tx.Exec(ctx, `UPDATE orders SET confirmed_at=clock_timestamp(),receipt=$2,rental_id=$3 WHERE id=$1`, key, body.Receipt, rentalID)
+		_, err = tx.Exec(ctx, `UPDATE orders SET confirmed_at=clock_timestamp(),receipt=$2,rental_id=$3,
+ granted_until=(SELECT ends_at FROM rentals WHERE id=$3) WHERE id=$1`, key, body.Receipt, rentalID)
 		var conflict *pgconn.PgError
 		if errors.As(err, &conflict) && conflict.Code == "23505" {
 			return fail(409, "交易流水号已用于其他订单")

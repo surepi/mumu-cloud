@@ -111,6 +111,20 @@ func TestVideoWebSocketRelayAndRevocation(t *testing.T) {
 	if len(assigned) != 1 {
 		t.Fatalf("two viewers should have one assignment: %+v", assigned)
 	}
+	const closed = "read tcp 127.0.0.1:123->127.0.0.1:456: use of closed network connection"
+	report.Instances[0].Capture, report.Instances[0].Fault = "error", closed
+	sync()
+	checkFault := func(want bool) {
+		t.Helper()
+		var active bool
+		if err := db.QueryRow(ctx, "SELECT fault_kind='capture' AND recovered_at IS NULL FROM instances WHERE id=$1", device).Scan(&active); err != nil || active != want {
+			t.Fatal(active, want, err)
+		}
+	}
+	checkFault(true)
+	report.Instances[0].Capture, report.Instances[0].Fault = "idle", ""
+	sync()
+	checkFault(true)
 	admin.request(t, "GET", a+"/video", nil, nil, 404)
 	dial := func(path string, client *http.Client, headers http.Header) *websocket.Conn {
 		t.Helper()
@@ -147,6 +161,7 @@ func TestVideoWebSocketRelayAndRevocation(t *testing.T) {
 	if err != nil || typ != websocket.MessageText || decode[video.Input](t, command) != input {
 		t.Fatalf("unexpected control message: %v %v %v", typ, command, err)
 	}
+	checkFault(false)
 	admin.request(t, "DELETE", controlPath, nil, nil, 204)
 	admin.request(t, "POST", controlPath+"/input", input, nil, 404)
 	viewer.request(t, "DELETE", a, nil, nil, 204)
@@ -159,7 +174,15 @@ func TestVideoWebSocketRelayAndRevocation(t *testing.T) {
 	if _, _, err := second.Read(read); err == nil || read.Err() != nil {
 		t.Fatalf("revoked video connection was not stopped: %v", err)
 	}
+	if _, _, err := publisher.Read(read); websocket.CloseStatus(err) != websocket.StatusNormalClosure {
+		t.Fatal("publisher close", err)
+	}
+	report.Instances[0].Capture, report.Instances[0].Fault = "error", closed
 	if len(sync()) != 0 {
 		t.Fatal("video still assigned after revocation")
 	}
+	checkFault(false)
+	report.Instances[0].Fault = "encoder failed"
+	sync()
+	checkFault(true)
 }

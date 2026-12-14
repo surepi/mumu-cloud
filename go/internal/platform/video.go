@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -103,6 +104,7 @@ func (s *Server) uploadVideo(w http.ResponseWriter, r *http.Request) error {
 				active := s.run.captures[capture.instance] == capture && capture.issuedUntil.After(now)
 				s.mu.Unlock()
 				if !active {
+					_ = conn.Close(websocket.StatusNormalClosure, "preview ended")
 					cancel()
 					return
 				}
@@ -112,6 +114,7 @@ func (s *Server) uploadVideo(w http.ResponseWriter, r *http.Request) error {
 	if capture.video.inputs != nil {
 		go s.sendPreviewInputs(ctx, conn, capture)
 	}
+	recoveryChecked := false
 	for {
 		kind, packet, err := conn.Read(ctx)
 		if err != nil || kind != websocket.MessageBinary || !video.Valid(packet) {
@@ -126,7 +129,20 @@ func (s *Server) uploadVideo(w http.ResponseWriter, r *http.Request) error {
 		}
 		s.mu.Unlock()
 		if !active {
+			_ = conn.Close(websocket.StatusNormalClosure, "preview ended")
 			return nil
+		}
+		// Short previews can finish before the next Agent heartbeat. Record the
+		// first keyframe once per connection, without holding the relay lock.
+		if !recoveryChecked && packet[0]&video.KeyFlag != 0 && packet[0]&video.ConfigFlag == 0 {
+			recoveryChecked = true
+			check, done := context.WithTimeout(context.Background(), time.Second)
+			_, err := s.db.Exec(check, `UPDATE instances SET recovered_at=$2
+ WHERE id=$1 AND fault_kind='capture' AND fault_at <= $2 AND recovered_at IS NULL`, capture.instance, now)
+			done()
+			if err != nil {
+				slog.Warn("记录视频恢复失败", "error", err)
+			}
 		}
 	}
 }

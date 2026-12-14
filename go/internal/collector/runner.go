@@ -27,7 +27,7 @@ import (
 )
 
 const interval = 5 * time.Second
-const Version = "go-0.7.1"
+const Version = "go-0.7.2"
 
 var credential = regexp.MustCompile(`^[A-Za-z0-9_-]{32,100}$`)
 var ErrRevoked = errors.New("主机凭据已撤销或无效")
@@ -404,19 +404,19 @@ func (r *Runner) stream(ctx context.Context, device Device, taskID string) error
 		}
 		return nil
 	}
-	if r.interactive == nil {
-		ctx = conn.CloseRead(ctx)
-		return r.video.StreamVideo(ctx, device, send)
-	}
-	ctx, stop := context.WithCancel(ctx)
-	defer stop()
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
 	inputs := make(chan video.Input, 1)
 	conn.SetReadLimit(4096)
 	go func() {
-		defer stop()
 		for {
 			kind, raw, err := conn.Read(ctx)
 			if err != nil {
+				if websocket.CloseStatus(err) == websocket.StatusNormalClosure {
+					stop(errTaskEnded)
+				} else {
+					stop(err)
+				}
 				return
 			}
 			var event video.Input
@@ -428,7 +428,17 @@ func (r *Runner) stream(ctx context.Context, device Device, taskID string) error
 			}
 		}
 	}()
-	return r.interactive.StreamInteractive(ctx, device, send, inputs)
+	if r.interactive == nil {
+		err = r.video.StreamVideo(ctx, device, send)
+	} else {
+		err = r.interactive.StreamInteractive(ctx, device, send, inputs)
+	}
+	// Closing the scrcpy socket on cancellation may return net.ErrClosed.
+	// Only an explicit normal close from the center ends the assignment.
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	return err
 }
 
 func (r *Runner) capture(ctx context.Context, device Device, taskID string, sequence int64) error {

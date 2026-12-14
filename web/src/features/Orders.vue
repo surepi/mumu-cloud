@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { CreditCard, Plus } from 'lucide-vue-next'
 import { api, useAuth, useAction, useData, notify } from '../api'
-import type { Shop, Rental, Order, Plan } from '../api/types'
+import type { Shop, Rental, Order, Plan, Stock } from '../api/types'
 import Page from '../shared/Page.vue'
 import Modal from '../shared/Modal.vue'
 import { money, date } from '../shared/format'
@@ -11,17 +11,25 @@ const admin = useAuth().user?.role === 'admin',
   route = useRoute()
 const { busy, run } = useAction()
 const { data, error, pending, refresh } = useData(async (signal) => {
-  const [shop, rentals] = await Promise.all([
+  const [shop, rentals, stock] = await Promise.all([
     api<Shop>('/shop', 'GET', undefined, signal),
     admin ? [] : api<Rental[]>('/rentals', 'GET', undefined, signal),
+    admin && order.value && !order.value.renew_id
+      ? api<Stock[]>('/admin/rental-pool', 'GET', undefined, signal)
+      : [],
   ])
-  return { ...shop, rentals: rentals.filter((r) => !r.reserved) }
+  return {
+    ...shop,
+    stock: stock.filter((d) => d.state === 'available' && d.ready && !d.reserved),
+    rentals: rentals.filter((r) => !r.reserved),
+  }
 })
 const plan = computed(() => data.value?.plans.find((p) => p.enabled))
 const renew = ref(String(route.query.renew || '')),
   price = ref<number>(),
   instructions = ref(''),
   publishing = ref(false),
+  device = ref('auto'),
   order = ref<Order>(),
   receipt = ref('')
 const requests = new Map<string, string>()
@@ -74,7 +82,10 @@ function collect() {
   )
     return
   void run(async () => {
-    await api('/admin/orders/' + order.value!.id + '/confirm', 'POST', { receipt: receipt.value.trim() })
+    await api('/admin/orders/' + order.value!.id + '/confirm', 'POST', {
+      receipt: receipt.value.trim(),
+      instance_id: order.value!.renew_id ? undefined : device.value,
+    })
     order.value = undefined
     receipt.value = ''
     await refresh()
@@ -87,7 +98,9 @@ watch(data, (shop) => {
   }
 })
 function showReceipt(value?: Order) {
+  device.value = 'auto'
   order.value = value
+  if (value && !value.renew_id) void refresh()
   receipt.value = ''
 }
 </script>
@@ -191,11 +204,21 @@ function showReceipt(value?: Order) {
         <br />
         {{ order.id }}
       </p>
+      <label v-if="!order.renew_id">
+        绑定空闲实例
+        <select v-model="device" required>
+          <option value="auto">从现有库存自动分配</option>
+          <option v-for="d in data?.stock" :key="d.id" :value="d.id">
+            {{ d.host_name }} / #{{ d.vm_index }} {{ d.name }}
+          </option>
+        </select>
+        <small v-if="!pending && !data?.stock.length">暂无可用库存，请补充后再确认。</small>
+      </label>
       <label>
         唯一交易流水号
         <input v-model="receipt" required maxlength="128" autocomplete="off" />
       </label>
-      <button class="primary" :disabled="busy">确认开通</button>
+      <button class="primary" :disabled="busy || (!order.renew_id && !data?.stock.length)">确认开通</button>
     </form>
   </Modal>
 </template>

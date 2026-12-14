@@ -6,6 +6,7 @@ import type { Host, Stock, User } from '../api/types'
 import { date, states, templates, active, fault } from '../shared/format'
 import Page from '../shared/Page.vue'
 import Modal from '../shared/Modal.vue'
+import RentalService from './RentalService.vue'
 import Provision from '../shared/Provision.vue'
 const { data, error, pending, refresh } = useData(async (signal) => {
   const [pool, hosts, users] = await Promise.all([
@@ -27,6 +28,7 @@ const labels: Record<string, string> = {
   leased: '已出租',
   retired: '已退役',
 }
+const service = ref<{ source: Stock; action: 'transfer' | 'compensate' | 'maintenance' }>()
 const filter = ref(''),
   search = ref(''),
   editing = ref<Stock>(),
@@ -40,15 +42,17 @@ const rows = computed(
   () =>
     data.value?.pool.filter(
       (d) =>
-        (!filter.value || filter.value === d.state) &&
+        (!filter.value ||
+          filter.value === d.state ||
+          (filter.value === 'maintenance' && d.maintenance_reason)) &&
         (title(d) + ' ' + (d.tenant || '')).toLowerCase().includes(search.value.trim().toLowerCase()),
     ) ?? [],
 )
-function open(d?: Stock) {
+function open(d?: Stock, selected = 'auto') {
   editing.value = d
   issuing.value = true
   deadline.value = d?.ends_at ? date(d.ends_at).replace(' ', 'T') : ''
-  device.value = 'auto'
+  device.value = selected
   tenant.value = ''
 }
 function submit() {
@@ -94,6 +98,10 @@ function rebuilt() {
   rebuild.value = undefined
   void refresh()
 }
+function serviceSaved() {
+  service.value = undefined
+  void refresh()
+}
 </script>
 <template>
   <Page
@@ -115,6 +123,7 @@ function rebuilt() {
           <input v-model="search" placeholder="搜索主机、实例或租户" aria-label="搜索" />
           <select v-model="filter" aria-label="库存状态">
             <option value="">全部状态</option>
+            <option value="maintenance">维护中</option>
             <option v-for="(label, k) in labels" :value="k" :key="k">{{ label }}</option>
           </select>
         </div>
@@ -137,6 +146,9 @@ function rebuilt() {
               <td>
                 <strong>#{{ d.vm_index }} {{ d.name }}</strong>
                 <small>{{ d.host_name }}</small>
+                <small v-if="d.maintenance_reason">
+                  维护中 · {{ d.maintenance_reason }} · {{ d.maintenance_by }} {{ date(d.maintenance_at) }}
+                </small>
               </td>
               <td>
                 <span
@@ -159,14 +171,33 @@ function rebuilt() {
               <td>{{ date(d.ends_at) }}</td>
               <td>
                 <fieldset class="actions" :disabled="busy" v-if="!d.reserved">
+                  <button
+                    v-if="d.state !== 'retired'"
+                    class="link"
+                    @click="service = { source: d, action: 'maintenance' }"
+                  >
+                    {{ d.maintenance_reason ? '解除维护' : '维护' }}
+                  </button>
                   <button class="link" v-if="d.state === 'unlisted'" @click="change(d, 'enroll')">
                     加入实例池
                   </button>
+                  <button
+                    v-if="d.state === 'available'"
+                    class="link"
+                    :disabled="!d.ready"
+                    @click="open(undefined, d.id)"
+                  >
+                    绑定租户
+                  </button>
                   <template v-if="d.rental_id">
+                    <button class="link" @click="service = { source: d, action: 'transfer' }">换机</button>
+                    <button class="link" @click="service = { source: d, action: 'compensate' }">
+                      故障补偿
+                    </button>
                     <button class="link" @click="open(d)">修改到期时间</button>
                     <button class="danger" @click="change(d, 'return')">结束租约</button>
                   </template>
-                  <template v-if="d.state === 'cleaning'">
+                  <template v-if="d.state === 'cleaning' && !d.maintenance_reason">
                     <button class="link" :disabled="!d.ready" @click="change(d, 'confirm-cleanup')">
                       确认清理并回池
                     </button>
@@ -188,6 +219,13 @@ function rebuilt() {
       <p v-if="!rows.length" class="empty">没有匹配的实例</p>
     </article>
   </Page>
+  <RentalService
+    v-if="service && data"
+    v-bind="service"
+    :pool="data.pool"
+    @close="service = undefined"
+    @saved="serviceSaved"
+  />
   <Modal
     v-if="issuing && data"
     :busy="busy"
