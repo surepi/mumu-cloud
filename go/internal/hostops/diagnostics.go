@@ -33,7 +33,7 @@ func (e Event) Valid() bool {
 		}
 	}
 	switch e.Code {
-	case "started", "sync_failed", "sync_restored", "scan_failed", "scan_restored", "settings_applied", "settings_rejected", "adb_retry", "adb_limit", "adb_restored", "device_retry", "device_limit", "device_restored", "stream_start", "stream_ready", "stream_ended", "stream_error", "stream_limit", "stream_restored":
+	case "rental_name_verified", "rental_name_failed", "started", "sync_failed", "sync_restored", "scan_failed", "scan_restored", "settings_applied", "settings_rejected", "adb_retry", "adb_limit", "adb_restored", "device_retry", "device_limit", "device_restored", "stream_start", "stream_ready", "stream_ended", "stream_error", "stream_limit", "stream_restored":
 		return true
 	}
 	return false

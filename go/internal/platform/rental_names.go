@@ -33,8 +33,8 @@ func (s *Server) rentalNames(ctx context.Context, hostID string, now time.Time) 
 			return nil, err
 		}
 		switch {
-		case pool == "template":
-			label.State = "template"
+		case pool == "template" || pool == "available":
+			label.State = pool
 			label.Tenant, label.EndsAt = "", nil
 		case (pool == "leased" || status == "expired") && label.EndsAt != nil:
 			label.State = "leased"

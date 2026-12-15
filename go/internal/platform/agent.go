@@ -302,6 +302,7 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 			slog.Warn("读取实例租约名称失败", "error", err)
 		} else {
 			response["rental_names"] = labels
+			response["rental_name_events"] = true
 		}
 	}
 	writeJSON(w, 200, response)

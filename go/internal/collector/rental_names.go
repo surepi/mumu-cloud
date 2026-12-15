@@ -16,25 +16,28 @@ type rentalNameSource interface {
 
 type rentalNameChange struct {
 	localID string
-	suffix  string
+	index   string
+	prefix  string
 }
 
 type rentalNameBatch struct {
+	report  bool
 	changes []rentalNameChange
 	expires time.Time
 }
 
-func (r *Runner) queueRentalNames(found []Device, labels []rentalname.Label, expires time.Time) {
-	latest := make(map[string]string, len(found))
+func (r *Runner) queueRentalNames(found []Device, labels []rentalname.Label, report bool, expires time.Time) {
+	latest := make(map[string]Device, len(found))
 	for _, device := range found {
-		latest[device.ID] = device.localTitle
+		latest[device.ID] = device
 	}
-	batch := rentalNameBatch{expires: expires}
+	batch := rentalNameBatch{expires: expires, report: report}
 	for _, label := range labels {
-		current := latest[label.LocalID]
-		suffix, valid := label.Suffix()
-		if valid && current != "" && rentalname.Base(current)+suffix != current {
-			batch.changes = append(batch.changes, rentalNameChange{label.LocalID, suffix})
+		device := latest[label.LocalID]
+		current := device.localTitle
+		prefix, valid := label.Prefix()
+		if valid && current != "" && rentalname.Title(current, device.Index, prefix) != current {
+			batch.changes = append(batch.changes, rentalNameChange{localID: label.LocalID, index: device.Index, prefix: prefix})
 		}
 	}
 	// Submit the most recent snapshot, including an empty set of changes.
@@ -47,7 +50,7 @@ func (r *Runner) queueRentalNames(found []Device, labels []rentalname.Label, exp
 
 func (r *Runner) runRentalNames(ctx context.Context) {
 	type attempt struct {
-		suffix string
+		prefix string
 		retry  time.Time
 	}
 	retries := make(map[string]attempt)
@@ -62,15 +65,21 @@ func (r *Runner) runRentalNames(ctx context.Context) {
 					break
 				}
 				last := retries[change.localID]
-				if last.suffix == change.suffix && last.retry.After(time.Now()) {
+				if last.prefix == change.prefix && last.retry.After(time.Now()) {
 					continue
 				}
-				if err := r.mumuNames.updateRentalName(work, change.localID, change.suffix); err != nil {
+				if err := r.mumuNames.updateRentalName(work, change.localID, change.prefix); err != nil {
 					if work.Err() == nil {
-						retries[change.localID] = attempt{change.suffix, time.Now().Add(30 * time.Second)}
+						retries[change.localID] = attempt{change.prefix, time.Now().Add(30 * time.Second)}
+						if batch.report {
+							r.ops.log("rental_name_failed", change.index)
+						}
 						slog.Warn("同步 MuMu 租约名称失败", "instance", change.localID, "error", err)
 					}
 					continue
+				}
+				if batch.report {
+					r.ops.log("rental_name_verified", change.index)
 				}
 				delete(retries, change.localID)
 			}
@@ -79,7 +88,7 @@ func (r *Runner) runRentalNames(ctx context.Context) {
 	}
 }
 
-func (m *MuMu) updateRentalName(ctx context.Context, localID, suffix string) error {
+func (m *MuMu) updateRentalName(ctx context.Context, localID, prefix string) error {
 	binding, ok := m.lookupBinding(localID)
 	if !ok {
 		return fmt.Errorf("实例尚未在本机绑定")
@@ -88,7 +97,7 @@ func (m *MuMu) updateRentalName(ctx context.Context, localID, suffix string) err
 	if err != nil {
 		return err
 	}
-	desired := rentalname.Base(before.Name) + suffix
+	desired := rentalname.Title(before.Name, binding.Index, prefix)
 	if before.Name == desired {
 		return nil
 	}

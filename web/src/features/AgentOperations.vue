@@ -43,6 +43,8 @@ const events: Record<string, string> = {
   device_limit: '实例重试已达上限',
   device_restored: '实例连接就绪',
   stream_start: '启动视频采集',
+  rental_name_verified: 'MuMu 实例名称已核对',
+  rental_name_failed: 'MuMu 实例名称同步失败',
   stream_ready: '视频关键帧已发送',
   stream_ended: '预览任务已结束',
   stream_error: '视频采集异常',

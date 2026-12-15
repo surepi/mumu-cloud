@@ -192,7 +192,7 @@ func (m *MuMu) inventoryDevices(inventory []MuMuInstance, allowNew bool) []Devic
 }
 
 func (item MuMuInstance) device(id string, autoDiscovered bool) Device {
-	base := []rune(rentalname.Base(item.Name))
+	base := []rune(rentalname.Base(item.Name, item.Index))
 	return Device{
 		ID: id, Index: item.Index, Name: string(base[:min(len(base), 160)]),
 		State: item.State, Serial: item.Serial, localTitle: item.Name, bindingIdentity: item.CreatedTimestamp,

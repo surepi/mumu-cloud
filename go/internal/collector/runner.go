@@ -28,7 +28,7 @@ import (
 )
 
 const interval = 5 * time.Second
-const Version = "go-0.8.1"
+const Version = "go-0.8.3"
 
 var credential = regexp.MustCompile(`^[A-Za-z0-9_-]{32,100}$`)
 var ErrRevoked = errors.New("主机凭据已撤销或无效")
@@ -294,11 +294,12 @@ func (r *Runner) sync(ctx context.Context) error {
 		return err
 	}
 	var result struct {
-		Settings    *hostops.Settings  `json:"settings"`
-		Paused      []string           `json:"paused"`
-		Check       string             `json:"check_update"`
-		Tasks       []assignment       `json:"tasks"`
-		RentalNames []rentalname.Label `json:"rental_names"`
+		Settings         *hostops.Settings  `json:"settings"`
+		Paused           []string           `json:"paused"`
+		Check            string             `json:"check_update"`
+		Tasks            []assignment       `json:"tasks"`
+		RentalNameEvents bool               `json:"rental_name_events"`
+		RentalNames      []rentalname.Label `json:"rental_names"`
 	}
 	if err := json.Unmarshal(raw, &result); err != nil {
 		return err
@@ -311,7 +312,7 @@ func (r *Runner) sync(ctx context.Context) error {
 		}
 	}
 	if r.mumuNames != nil {
-		r.queueRentalNames(found, result.RentalNames, start.Add(12*time.Second))
+		r.queueRentalNames(found, result.RentalNames, result.RentalNameEvents, start.Add(12*time.Second))
 	}
 
 	r.mu.Lock()

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"mumu-cloud/internal/rentalname"
 )
 
 func TestMuMuRentalRenameUpdatesAndRestoresBoundInstance(t *testing.T) {
@@ -32,7 +34,7 @@ esac
 		t.Fatal(err)
 	}
 	base := "MuMu 测试机"
-	if err := os.WriteFile(filepath.Join(dir, "title"), []byte(base+"\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "title"), []byte(base+" 【租约 view3 01-13 10:00 到期】\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	binding := LocalInstance{ID: "win-3", Index: "3", CreatedTimestamp: "1000"}
@@ -43,15 +45,19 @@ esac
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	start := " 【租约 view3 01-13 10:00 到期】"
-	newEnd := " 【租约 view3 01-14 12:00 到期】"
-	expired := " 【租约 view3 01-14 12:00 已到期】"
-	for _, suffix := range []string{start, start, newEnd, expired, ""} {
-		if err := agent.updateRentalName(ctx, binding.ID, suffix); err != nil {
+	start := "【01-13 10:00到期 view3】"
+	newEnd := "【01-14 12:00到期 view3】"
+	expired := "【01-14 12:00已到期 view3】"
+	for _, prefix := range []string{start, start, newEnd, expired, ""} {
+		if err := agent.updateRentalName(ctx, binding.ID, prefix); err != nil {
 			t.Fatal(err)
 		}
+		want := base
+		if prefix != "" {
+			want = prefix + " · " + base
+		}
 		found, err := agent.Discover(ctx)
-		if err != nil || len(found) != 1 || found[0].Name != base || found[0].localTitle != base+suffix {
+		if err != nil || len(found) != 1 || found[0].Name != base || found[0].localTitle != want {
 			t.Fatalf("unexpected original or actual name: %+v, %v", found, err)
 		}
 	}
@@ -64,7 +70,39 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := base + start + "\n" + base + newEnd + "\n" + base + expired + "\n" + base + "\n"; string(calls) != want {
+	if want := start + " · " + base + "\n" + newEnd + " · " + base + "\n" + expired + " · " + base + "\n" + base + "\n"; string(calls) != want {
 		t.Fatalf("unexpected rename commands: %s", calls)
 	}
+}
+
+type fakeRenamer struct{}
+
+func (fakeRenamer) updateRentalName(_ context.Context, localID, prefix string) error {
+	if localID == "fail" {
+		return os.ErrPermission
+	}
+	return nil
+}
+func TestRenameFeedback(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := &Runner{ops: newOperations(1), mumuNames: fakeRenamer{}, nameUpdates: make(chan rentalNameBatch, 1)}
+	found := []Device{{ID: "ok", Index: "0", localTitle: "MuMu安卓设备"}, {ID: "fail", Index: "1", localTitle: "MuMu安卓设备-1"}, {ID: "same", Index: "2", localTitle: "【待清理】#2"}}
+	labels := []rentalname.Label{{LocalID: "ok", State: "template"}, {LocalID: "fail", State: "cleaning"}, {LocalID: "same", State: "cleaning"}}
+	r.queueRentalNames(found, labels, true, time.Now().Add(5*time.Second))
+	if len((<-r.nameUpdates).changes) != 2 {
+		t.Fatal("unchanged instance queued")
+	}
+	go r.runRentalNames(ctx)
+	r.queueRentalNames(found, labels, true, time.Now().Add(5*time.Second))
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		events := r.ops.snapshot()
+		if len(events) == 3 {
+			if events[1].Code != "rental_name_verified" || events[1].Index != "0" || events[2].Code != "rental_name_failed" || events[2].Index != "1" {
+				t.Fatal(events)
+			}
+			return
+		}
+	}
+	t.Fatal("missing rename feedback")
 }

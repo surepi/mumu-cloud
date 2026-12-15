@@ -138,7 +138,7 @@ func TestRentalLifecycle(t *testing.T) {
 	cleanup := func() { admin.request(t, "POST", pool+"/confirm-cleanup", map[string]bool{"cleaned": true}, nil, 204) }
 	assertName("cleaning")
 	cleanup()
-	assertName("clear")
+	assertName("available")
 
 	type attempt struct {
 		tenant string
@@ -300,7 +300,7 @@ func TestRentalLifecycle(t *testing.T) {
 	upload(assigned[0], 2, 409)
 	admin.request(t, "POST", "/api/v1/admin/rentals", rentalBody(successor, time.Minute), nil, 409)
 	cleanup()
-	assertName("clear")
+	assertName("available")
 	if r := list(admin).Items[0].Rental; r == nil || r.State != "available" || r.EndsAt != nil || r.Expired {
 		t.Fatalf("old lease retained after cleanup: %+v", r)
 	}
