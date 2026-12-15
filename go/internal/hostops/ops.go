@@ -1,10 +1,13 @@
 package hostops
 
 type Info struct {
-	Power        bool     `json:"power,omitempty"`
-	AutoDiscover bool     `json:"auto_discover,omitempty"`
-	Templates    []string `json:"templates,omitempty"`
-	Metrics      *Metrics `json:"metrics,omitempty"`
+	DeviceName   string    `json:"device_name,omitempty"`
+	Settings     *Settings `json:"settings,omitempty"`
+	Rejected     int64     `json:"rejected,omitempty"`
+	Power        bool      `json:"power,omitempty"`
+	AutoDiscover bool      `json:"auto_discover,omitempty"`
+	Templates    []string  `json:"templates,omitempty"`
+	Metrics      *Metrics  `json:"metrics,omitempty"`
 }
 
 type Metrics struct {

@@ -27,6 +27,7 @@ type reportedInstance struct {
 	AutoDiscovered bool   `json:"auto_discovered,omitempty"`
 }
 type report struct {
+	Events       []hostops.Event    `json:"events"`
 	ManualUpdate bool               `json:"manual_update"`
 	CheckFailed  string             `json:"check_failed"`
 	RunID        string             `json:"run_id"`
@@ -129,6 +130,8 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 	var old []existing
 	var enrolled []string
 	var check string
+	var desired *hostops.Settings
+	var paused []string
 	ready := make(map[string]bool)
 	ids := make(map[string]string)
 	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
@@ -156,10 +159,20 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
  WHEN update_request<>'' AND update_requested_at<clock_timestamp()-interval '1 minute' THEN '未收到检查请求，请核对 Windows 更新任务'
  ELSE update_error END,
  update_request=CASE WHEN update_request=$12 OR update_requested_at<clock_timestamp()-interval '1 minute' THEN '' ELSE update_request END,
-			tenant_power=$6,auto_shutdown=$7,input_control=$8,agent_info=$9::jsonb WHERE id=$10 RETURNING update_request`,
+			tenant_power=$6,auto_shutdown=$7,input_control=$8,agent_info=$9::jsonb WHERE id=$10 RETURNING update_request,desired_settings`,
 			now, body.Instances != nil, body.Version, body.RunID, body.Power, body.Power && body.TenantPower, body.Power && body.AutoShutdown,
-			body.Video && body.Input, info, host.ID, body.ManualUpdate, body.CheckFailed).Scan(&check); err != nil {
+			body.Video && body.Input, info, host.ID, body.ManualUpdate, body.CheckFailed).Scan(&check, &desired); err != nil {
 			return err
+		}
+		if err := recordEvents(ctx, tx, host.ID, body); err != nil {
+			return err
+		}
+		if body.Ops.Settings != nil {
+			err := tx.QueryRow(ctx, `SELECT ARRAY(SELECT i.local_id FROM instances i LEFT JOIN rental_pool p ON p.instance_id=i.id
+ WHERE i.host_id=$1 AND (p.state='retired' OR EXISTS(SELECT 1 FROM instance_maintenance m WHERE m.instance_id=i.id AND m.ended_at IS NULL)))`, host.ID).Scan(&paused)
+			if err != nil {
+				return err
+			}
 		}
 		if body.Instances == nil {
 			return nil
@@ -272,6 +285,12 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	response := map[string]any{"tasks": tasks}
+	if body.Ops.Settings != nil {
+		response["paused"] = paused
+		if desired != nil && *desired != *body.Ops.Settings {
+			response["settings"] = desired
+		}
+	}
 	if body.ManualUpdate && check != "" {
 		response["check_update"] = check
 	}
@@ -288,6 +307,10 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 }
 
 func encodeHostInfo(info hostops.Info) ([]byte, error) {
+	info.DeviceName = hostops.DeviceName(info.DeviceName)
+	if info.Settings != nil && !info.Settings.Valid() {
+		return nil, fail(422, "采集参数错误")
+	}
 	if len(info.Templates) > 32 {
 		return nil, fail(422, "模板数量超限")
 	}

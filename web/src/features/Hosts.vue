@@ -30,6 +30,7 @@ import {
 } from '../shared/format'
 import Page from '../shared/Page.vue'
 import Modal from '../shared/Modal.vue'
+import AgentOperations from './AgentOperations.vue'
 import Provision from '../shared/Provision.vue'
 const { data, error, pending, refresh } = useData(async (signal) => {
   const [hosts, pool] = await Promise.all([
@@ -60,6 +61,7 @@ const updates: Record<string, string> = {
   unknown: '版本未知',
 }
 const { busy, run } = useAction()
+const operations = ref<Host>()
 const adding = ref(false),
   name = ref(''),
   token = ref(''),
@@ -137,6 +139,7 @@ function created() {
           <span class="symbol"><Server /></span>
           <div>
             <h2>{{ h.name }}</h2>
+            <small v-if="h.alias && h.alias !== h.name">别名 {{ h.alias }}</small>
             <small>最近心跳 {{ date(h.last_seen) }}</small>
           </div>
         </div>
@@ -236,6 +239,7 @@ function created() {
       </details>
       <details class="section">
         <summary>主机设置与运维</summary>
+        <button class="bordered" @click="operations = h">Agent 日志与配置</button>
         <fieldset :disabled="busy">
           <div class="actions">
             <button
@@ -331,8 +335,8 @@ function created() {
   <Modal v-if="adding" title="添加 Windows 主机" :busy="busy" @close="adding = false">
     <form class="stack" @submit.prevent="create">
       <label>
-        主机名称
-        <input v-model="name" required maxlength="120" placeholder="例如 Windows 01" />
+        主机别名（选填）
+        <input v-model="name" maxlength="120" placeholder="接入后优先显示 Windows 计算机名" />
       </label>
       <button class="primary" :disabled="busy">添加主机</button>
     </form>
@@ -353,5 +357,6 @@ function created() {
       复制
     </button>
   </Modal>
+  <AgentOperations v-if="operations" :host="operations" @close="operations = undefined" />
   <Provision v-if="provision" :host="provision" @close="provision = undefined" @done="created()" />
 </template>

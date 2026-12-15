@@ -30,6 +30,11 @@ const routes = [
     component: () => import('./features/Users.vue'),
     meta: { role: 'admin', title: '账号与授权' },
   },
+  {
+    path: '/admin/audit',
+    component: () => import('./features/Audit.vue'),
+    meta: { role: 'admin', title: '操作日志' },
+  },
   { path: '/:pathMatch(.*)*', redirect: '/login' },
 ]
 const app = createApp(App).use(createPinia())

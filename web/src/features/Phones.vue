@@ -29,6 +29,7 @@ const { data, error, pending, refresh } = useData(async (signal) => {
   ])
   return { ...listing, rentals }
 })
+const reminders = computed(() => data.value?.rentals.filter((r) => r.reminder_days) ?? [])
 const leases = computed(() => new Map(data.value?.rentals.map((r) => [r.instance_id, r])))
 watch([host, state], () => {
   if (page.value !== 1) page.value = 1
@@ -80,6 +81,17 @@ function giveBack(d: Device) {
   >
     <template #actions><RouterLink v-if="tenant" to="/orders" class="primary">购买月卡</RouterLink></template>
     <template v-if="data">
+      <div v-if="tenant && reminders.length" class="card" aria-live="polite">
+        <h2>即将到期</h2>
+        <div class="row grant" v-for="r in reminders" :key="r.id">
+          <div>
+            <strong>#{{ r.vm_index }} {{ r.instance_name }}</strong>
+            <small>{{ r.reminder_days === 1 ? '24' : '72' }} 小时内到期 · {{ date(r.ends_at) }}</small>
+          </div>
+          <span v-if="r.reserved">到期转模板，不可续费</span>
+          <RouterLink v-else :to="{ path: '/orders', query: { renew: r.id } }">续费月卡</RouterLink>
+        </div>
+      </div>
       <section v-if="watching.length">
         <div class="row">
           <h2>正在预览 · {{ watching.length }}</h2>

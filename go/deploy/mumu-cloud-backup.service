@@ -1,0 +1,14 @@
+[Unit]
+Description=MuMu Cloud PostgreSQL backup
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+UMask=0077
+EnvironmentFile=-/etc/mumu-cloud-go/backup.env
+ExecStart=/bin/bash /opt/mumu-cloud/go/deploy/backup-postgres.sh
+TimeoutStartSec=1h
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes

@@ -395,7 +395,7 @@ nav {
   display: grid;
   gap: 6px;
 }
-nav a {
+nav a, nav button.link {
   color: #566681;
   gap: 13px;
   padding: 13px 16px;
@@ -904,7 +904,7 @@ dialog textarea {
     overflow: auto;
     padding-bottom: 10px;
   }
-  nav a {
+  nav a, nav button.link {
     padding: 9px 12px;
     gap: 6px;
   }

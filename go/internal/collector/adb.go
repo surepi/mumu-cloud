@@ -69,6 +69,7 @@ type Device struct {
 }
 
 type ADB struct {
+	ops             *operations
 	cfg             Config
 	env             []string
 	devicesByConfig []Device
@@ -134,6 +135,9 @@ func newADB(cfg Config) (*ADB, error) {
 			continue
 		}
 		adb.env = append(adb.env, setting)
+	}
+	if cfg.Mode == "local_mumu" {
+		adb.ops = newOperations(cfg.MaxParallel)
 	}
 	return adb, nil
 }
@@ -261,6 +265,14 @@ func (adb *ADB) Discover(ctx context.Context) ([]Device, error) {
 }
 
 func (adb *ADB) discover(ctx context.Context, configured []Device) ([]Device, error) {
+	if adb.ops != nil {
+		for _, d := range configured {
+			if d.Serial == "" {
+				delete(adb.ops.attempts, d.ID)
+				delete(adb.nextConnect, d.ID)
+			}
+		}
+	}
 	connectable := false
 	for _, device := range configured {
 		if device.Serial != "" {
@@ -272,15 +284,26 @@ func (adb *ADB) discover(ctx context.Context, configured []Device) ([]Device, er
 		return configured, nil
 	}
 	states, err := adb.devices(ctx)
-	if err != nil && adb.cfg.Mode == "local_mumu" && ctx.Err() == nil && !errors.Is(err, ErrADBExited) {
+	if err != nil && adb.cfg.Mode == "local_mumu" && ctx.Err() == nil && !errors.Is(err, ErrADBExited) && adb.ops.serverRetry(configured, time.Now()) {
 		if _, startErr := adb.command(ctx, 3*time.Second, "start-server"); startErr != nil {
+			if adb.ops != nil && adb.ops.serverAttempts == retryLimit {
+				adb.ops.log("adb_limit", "")
+			}
 			return nil, errors.Join(err, startErr)
 		}
 		clear(adb.nextConnect)
 		states, err = adb.devices(ctx)
+		if err != nil && adb.ops != nil && adb.ops.serverAttempts == retryLimit {
+			adb.ops.log("adb_limit", "")
+		}
 	}
 	if err != nil {
 		return nil, err
+	}
+	if adb.ops != nil && adb.ops.serverAttempts > 0 {
+		adb.ops.serverAttempts = 0
+		adb.ops.serverNext = time.Time{}
+		adb.ops.log("adb_restored", "")
 	}
 	now := time.Now()
 	toConnect := []Device{}
@@ -289,9 +312,10 @@ func (adb *ADB) discover(ctx context.Context, configured []Device) ([]Device, er
 			delete(adb.nextConnect, device.ID)
 			continue
 		}
+		allowed := adb.ops.checkDevice(device, states[device.Serial])
 		if states[device.Serial] == "device" {
 			delete(adb.nextConnect, device.ID)
-		} else if !adb.nextConnect[device.ID].After(now) {
+		} else if allowed && !adb.nextConnect[device.ID].After(now) {
 			toConnect = append(toConnect, device)
 		}
 	}
@@ -301,7 +325,13 @@ func (adb *ADB) discover(ctx context.Context, configured []Device) ([]Device, er
 		})
 		var workers sync.WaitGroup
 		for _, device := range toConnect[:min(4, len(toConnect))] {
-			adb.nextConnect[device.ID] = now.Add(10 * time.Second)
+			delay := 10 * time.Second
+			if adb.ops != nil {
+				delay = interval << adb.ops.attempts[device.ID]
+				adb.ops.attempts[device.ID]++
+				adb.ops.log("device_retry", device.Index)
+			}
+			adb.nextConnect[device.ID] = now.Add(delay)
 			workers.Add(1)
 			go func() {
 				defer workers.Done()
@@ -313,6 +343,15 @@ func (adb *ADB) discover(ctx context.Context, configured []Device) ([]Device, er
 		}
 		workers.Wait()
 		states, err = adb.devices(ctx)
+		if adb.ops != nil && err == nil {
+			for _, d := range toConnect[:min(4, len(toConnect))] {
+				if states[d.Serial] == "device" {
+					adb.ops.checkDevice(d, "device")
+				} else if adb.ops.attempts[d.ID] == retryLimit {
+					adb.ops.log("device_limit", d.Index)
+				}
+			}
+		}
 		if err != nil {
 			return nil, err
 		}

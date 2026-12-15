@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -27,7 +28,7 @@ import (
 )
 
 const interval = 5 * time.Second
-const Version = "go-0.7.2"
+const Version = "go-0.8.0"
 
 var credential = regexp.MustCompile(`^[A-Za-z0-9_-]{32,100}$`)
 var ErrRevoked = errors.New("主机凭据已撤销或无效")
@@ -84,6 +85,8 @@ type photoTask struct {
 }
 
 type Runner struct {
+	ops                    *operations
+	paused                 map[string]bool
 	lastCheck, checkFailed string
 	source                 Source
 	video                  videoSource
@@ -169,7 +172,12 @@ func NewRunner(cfg Config, source Source) (*Runner, error) {
 		return nil, err
 	}
 	client := &http.Client{Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return &Runner{
+	var opsState *operations
+	if m, ok := source.(*MuMu); ok {
+		opsState = m.ops
+		opsState.awaitingSync = true
+	}
+	return &Runner{ops: opsState,
 		source: source, video: video, interactive: interactive, hostOps: ops, runHostOperations: cfg.HostPower || len(cfg.Templates) > 0 || cfg.AutoDiscover,
 		power: power, mumuNames: names, nameUpdates: nameUpdates,
 		tenantPower: cfg.TenantPower, autoShutdown: cfg.AutoShutdown,
@@ -250,7 +258,25 @@ func (r *Runner) sync(ctx context.Context) error {
 	if r.hostOps != nil {
 		hostInfo = r.hostOps.hostInfo()
 	}
+	var events []hostops.Event
+	if r.ops != nil {
+		if (err != nil) != r.ops.scanFailed {
+			r.ops.scanFailed = err != nil
+			if err != nil {
+				r.ops.log("scan_failed", "")
+			} else {
+				r.ops.log("scan_restored", "")
+			}
+		}
+		if name, err := os.Hostname(); err == nil {
+			hostInfo.DeviceName = hostops.DeviceName(name)
+		}
+		hostInfo.Settings = r.ops.settings.Load()
+		hostInfo.Rejected = r.ops.rejected
+		events = r.ops.snapshot()
+	}
 	payload, err := json.Marshal(map[string]any{
+		"events":        events,
 		"manual_update": supportsUpdateTask, "check_failed": r.checkFailed, "run_id": r.runID, "version": Version, "instances": reports, "video": r.video != nil, "power_control": r.power != nil,
 		"sync_rental_names": r.mumuNames != nil,
 		"tenant_power":      r.tenantPower, "auto_shutdown": r.autoShutdown, "bindings": bindings,
@@ -266,6 +292,8 @@ func (r *Runner) sync(ctx context.Context) error {
 		return err
 	}
 	var result struct {
+		Settings    *hostops.Settings  `json:"settings"`
+		Paused      []string           `json:"paused"`
 		Check       string             `json:"check_update"`
 		Tasks       []assignment       `json:"tasks"`
 		RentalNames []rentalname.Label `json:"rental_names"`
@@ -286,6 +314,12 @@ func (r *Runner) sync(ctx context.Context) error {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.ops != nil {
+		r.ops.ack(events)
+		r.ops.configure(result.Settings, result.Paused)
+		r.parallel = r.ops.settings.Load().Parallel
+		r.paused = r.ops.paused
+	}
 	now := time.Now()
 	next := make(map[string]*photoTask, len(result.Tasks))
 	for _, item := range result.Tasks {
@@ -300,6 +334,11 @@ func (r *Runner) sync(ctx context.Context) error {
 		}
 		task.deadline = deadline
 		next[item.Local] = task
+	}
+	for key, task := range r.tasks {
+		if next[key] != task {
+			r.ops.log("stream_ended", r.devices[key].Index)
+		}
 	}
 	r.tasks = next
 	return nil
@@ -327,6 +366,9 @@ func (r *Runner) schedule(ctx context.Context, results chan<- outcome, now time.
 	ready := make([]string, 0, len(r.tasks))
 	for key, task := range r.tasks {
 		device := r.devices[key]
+		if r.ops != nil && task.failures > 0 && (r.paused[key] || !r.ops.settings.Load().Recovery || task.failures > retryLimit) {
+			continue
+		}
 		if _, busy := r.active[key]; !busy && device.State == "ready" && !task.due.After(now) && task.deadline.After(now) {
 			ready = append(ready, key)
 		}
@@ -340,6 +382,7 @@ func (r *Runner) schedule(ctx context.Context, results chan<- outcome, now time.
 	})
 	for _, key := range ready[:min(slots, len(ready))] {
 		task := r.tasks[key]
+		r.ops.log("stream_start", r.devices[key].Index)
 		task.sequence++
 		task.due = now.Add(interval)
 		device, taskID, sequence := r.devices[key], task.id, task.sequence
@@ -394,10 +437,15 @@ func (r *Runner) stream(ctx context.Context, device Device, taskID string) error
 		if err := conn.Write(write, websocket.MessageBinary, packet); err != nil {
 			return err
 		}
-		if first {
+		if first && packet[0]&video.KeyFlag != 0 {
 			first = false
 			r.mu.Lock()
 			if task := r.tasks[device.ID]; task != nil && task.id == taskID {
+				if task.failures > 0 {
+					r.ops.log("stream_restored", device.Index)
+				} else {
+					r.ops.log("stream_ready", device.Index)
+				}
 				task.status, task.failures = "capturing", 0
 			}
 			r.mu.Unlock()
@@ -477,6 +525,10 @@ func (r *Runner) finish(result outcome) {
 		task.status = "error"
 		task.detail = faultText(result.err.Error())
 		task.failures++
+		r.ops.log("stream_error", r.devices[result.device].Index)
+		if task.failures > retryLimit || r.ops != nil && (!r.ops.settings.Load().Recovery || r.paused[result.device]) {
+			r.ops.log("stream_limit", r.devices[result.device].Index)
+		}
 		delay := interval * (1 << min(task.failures-1, 3))
 		task.due = time.Now().Add(min(delay, 30*time.Second))
 	}
@@ -531,8 +583,14 @@ func (r *Runner) Run(parent context.Context) error {
 				return err
 			}
 			if err == nil {
+				if failures > 0 {
+					r.ops.log("sync_restored", "")
+				}
 				failures = 0
 			} else {
+				if failures == 0 {
+					r.ops.log("sync_failed", "")
+				}
 				failures++
 				next = time.Now().Add(min(interval*(1<<min(failures-1, 3)), 30*time.Second))
 				slog.Warn("同步失败", "error", err)

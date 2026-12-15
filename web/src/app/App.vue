@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { watch, computed } from 'vue'
+import { watch, computed, ref } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import {
   Server,
+  ShieldCheck,
+  ScrollText,
   Smartphone,
   ReceiptText,
   Users,
@@ -15,6 +17,9 @@ import {
   AlertCircle,
 } from 'lucide-vue-next'
 import { api, useAuth, notice, failed, useAction } from '../api'
+import AdminAlerts from '../features/AdminAlerts.vue'
+import AccountSecurity from '../features/AccountSecurity.vue'
+const security = ref(false)
 const auth = useAuth(),
   router = useRouter(),
   route = useRoute()
@@ -28,6 +33,7 @@ const icons: Record<string, typeof Server> = {
   rentals: Layers,
   billing: ReceiptText,
   users: Users,
+  audit: ScrollText,
 }
 const links = computed(() => router.options.routes.filter((r) => r.meta?.role === auth.user?.role))
 const roles = { admin: '管理员', tenant: '租户', viewer: '观看者' }
@@ -35,6 +41,7 @@ watch(
   () => auth.user,
   (u, old) => {
     if (!u && old) {
+      security.value = false
       notice.value = ''
       void router.replace('/login')
     }
@@ -72,6 +79,10 @@ function logout() {
           <component :is="icons[r.path.split('/').pop()!]" />
           {{ r.meta?.title }}
         </RouterLink>
+        <button class="link" @click="security = true">
+          <ShieldCheck />
+          账号安全
+        </button>
       </nav>
       <div class="profile">
         <span class="avatar">{{ auth.user.username[0]?.toUpperCase() }}</span>
@@ -82,13 +93,17 @@ function logout() {
         <button aria-label="退出登录" title="退出登录" :disabled="busy" @click="logout"><LogOut /></button>
       </div>
     </aside>
+    <AccountSecurity v-if="security" @close="security = false" />
     <main>
       <header>
         <span>控制台</span>
         <ChevronRight />
         {{ route.meta.title }}
       </header>
-      <div class="content"><RouterView :key="route.path" /></div>
+      <div class="content">
+        <AdminAlerts v-if="auth.user.role === 'admin'" />
+        <RouterView :key="route.path" />
+      </div>
     </main>
   </div>
   <RouterView v-else-if="route.path === '/login'" />

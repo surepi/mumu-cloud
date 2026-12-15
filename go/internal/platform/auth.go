@@ -198,7 +198,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		if _, err := tx.Exec(r.Context(), `DELETE FROM sessions WHERE expires<=$1 OR token_hash=$2`, now, clear); err != nil {
 			return err
 		}
-		_, err := tx.Exec(r.Context(), `INSERT INTO sessions VALUES($1,$2,$3,$4)`, result.session, result.ID, result.csrf, result.expires)
+		_, err := tx.Exec(r.Context(), `INSERT INTO sessions(token_hash,user_id,csrf,expires,created_at,device) VALUES($1,$2,$3,$4,$5,$6)`, result.session, result.ID, result.csrf, result.expires, now, deviceLabel(r.UserAgent()))
 		return err
 	}); err != nil {
 		return err

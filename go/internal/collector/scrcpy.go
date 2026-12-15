@@ -91,12 +91,13 @@ func (m *MuMu) streamVideo(ctx context.Context, device Device, send func([]byte)
 	if err := m.verifyCaptureTarget(ctx, device); err != nil {
 		return err
 	}
+	settings := m.ops.settings.Load()
 	child, cancel := context.WithCancel(ctx)
 	cmd := localCommand(child, m.cfg.ADBPath, "-s", device.Serial, "shell",
 		"CLASSPATH="+scrcpyDevicePath, "app_process", "/", "com.genymobile.scrcpy.Server", scrcpyVersion,
 		"scid="+socketID, "tunnel_forward=true", "audio=false", "control="+strconv.FormatBool(inputs != nil), "cleanup=false",
 		"clipboard_autosync=false",
-		"send_device_meta=false", "video_codec=h264", "max_size=720", "max_fps=24", "video_bit_rate=2000000",
+		"send_device_meta=false", "video_codec=h264", "max_size="+strconv.Itoa(settings.Size), "max_fps="+strconv.Itoa(settings.FPS), "video_bit_rate="+strconv.Itoa(settings.Bitrate*1000),
 		"video_codec_options=i-frame-interval:int=1")
 	cmd.Env, cmd.Stdout, cmd.Stderr = m.env, os.Stderr, os.Stderr
 	if err := cmd.Start(); err != nil {

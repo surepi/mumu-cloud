@@ -6,6 +6,7 @@ import type { Host, Stock, User } from '../api/types'
 import { date, states, templates, active, fault } from '../shared/format'
 import Page from '../shared/Page.vue'
 import Modal from '../shared/Modal.vue'
+import BatchOperations from './BatchOperations.vue'
 import RentalService from './RentalService.vue'
 import Provision from '../shared/Provision.vue'
 const { data, error, pending, refresh } = useData(async (signal) => {
@@ -44,10 +45,23 @@ const rows = computed(
       (d) =>
         (!filter.value ||
           filter.value === d.state ||
-          (filter.value === 'maintenance' && d.maintenance_reason)) &&
+          (filter.value === 'maintenance' && d.maintenance_reason) ||
+          (filter.value === 'due' && d.reminder_days) ||
+          (filter.value === 'today' && d.reminder_days === 1)) &&
         (title(d) + ' ' + (d.tenant || '')).toLowerCase().includes(search.value.trim().toLowerCase()),
     ) ?? [],
 )
+const checked = ref<string[]>([])
+const selection = computed(() => rows.value.filter((d) => checked.value.includes(d.id)))
+const batch = ref<Stock[]>()
+function toggleAll() {
+  checked.value = selection.value.length === rows.value.length ? [] : rows.value.map((d) => d.id)
+}
+function closeBatch() {
+  batch.value = undefined
+  checked.value = []
+  void refresh()
+}
 function open(d?: Stock, selected = 'auto') {
   editing.value = d
   issuing.value = true
@@ -112,6 +126,9 @@ function serviceSaved() {
     @refresh="refresh"
   >
     <template #actions>
+      <button class="bordered" :disabled="!selection.length || busy" @click="batch = selection">
+        批量操作（{{ selection.length }}）
+      </button>
       <button class="primary" @click="open()" :disabled="!data">
         <Plus />
         发出租约
@@ -123,6 +140,8 @@ function serviceSaved() {
           <input v-model="search" placeholder="搜索主机、实例或租户" aria-label="搜索" />
           <select v-model="filter" aria-label="库存状态">
             <option value="">全部状态</option>
+            <option value="due">72 小时内到期</option>
+            <option value="today">24 小时内到期</option>
             <option value="maintenance">维护中</option>
             <option v-for="(label, k) in labels" :value="k" :key="k">{{ label }}</option>
           </select>
@@ -133,6 +152,14 @@ function serviceSaved() {
         <table>
           <thead>
             <tr>
+              <th>
+                <input
+                  type="checkbox"
+                  aria-label="全选当前筛选结果"
+                  :checked="!!rows.length && selection.length === rows.length"
+                  @change="toggleAll"
+                />
+              </th>
               <th>实例 / 主机</th>
               <th>库存状态</th>
               <th>设备状态</th>
@@ -143,6 +170,9 @@ function serviceSaved() {
           </thead>
           <tbody>
             <tr v-for="d in rows" :key="d.id">
+              <td>
+                <input type="checkbox" v-model="checked" :value="d.id" :aria-label="'选择 ' + title(d)" />
+              </td>
               <td>
                 <strong>#{{ d.vm_index }} {{ d.name }}</strong>
                 <small>{{ d.host_name }}</small>
@@ -168,7 +198,10 @@ function serviceSaved() {
               </td>
               <td>{{ fault(d, data.hosts.get(d.host_id)) || states[d.device_state] }}</td>
               <td>{{ d.tenant || '—' }}</td>
-              <td>{{ date(d.ends_at) }}</td>
+              <td>
+                {{ date(d.ends_at) }}
+                <small v-if="d.reminder_days" class="tag warn">{{ d.reminder_days * 24 }} 小时内到期</small>
+              </td>
               <td>
                 <fieldset class="actions" :disabled="busy" v-if="!d.reserved">
                   <button
@@ -219,6 +252,7 @@ function serviceSaved() {
       <p v-if="!rows.length" class="empty">没有匹配的实例</p>
     </article>
   </Page>
+  <BatchOperations v-if="batch" :selection="batch" @close="closeBatch" @refresh="refresh" />
   <RentalService
     v-if="service && data"
     v-bind="service"

@@ -42,11 +42,14 @@ export interface Rental {
   instance_id: string
   instance_name: string
   vm_index: string
+  reminder_days?: 0 | 1 | 3
   reserved: boolean
   starts_at: string
   ends_at: string
 }
 export interface Stock extends Named {
+  power_available?: boolean
+  binding_identity?: string
   maintenance_reason?: string
   maintenance_by?: string | null
   maintenance_at?: string | null
@@ -55,6 +58,7 @@ export interface Stock extends Named {
   vm_index: string
   state: string
   device_state: string
+  reminder_days?: 0 | 1 | 3
   reserved: boolean
   ready: boolean
   tenant: string | null
@@ -66,6 +70,7 @@ export interface Stock extends Named {
   fault_kind: string
 }
 export interface Host extends Named {
+  alias?: string
   online: boolean
   enabled: boolean
   last_seen: number | null

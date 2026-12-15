@@ -88,7 +88,7 @@ export function useAction() {
   }
   return { busy, run }
 }
-export function useData<T>(load: (signal: AbortSignal) => Promise<T>) {
+export function useData<T>(load: (signal: AbortSignal) => Promise<T>, poll = true) {
   const data = shallowRef<T>(),
     error = ref(''),
     pending = ref(false)
@@ -117,7 +117,7 @@ export function useData<T>(load: (signal: AbortSignal) => Promise<T>) {
   }
   onMounted(() => {
     void refresh()
-    interval = window.setInterval(visible, 5000)
+    if (poll) interval = window.setInterval(visible, 5000)
     document.addEventListener('visibilitychange', visible)
   })
   onUnmounted(() => {

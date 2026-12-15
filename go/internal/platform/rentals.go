@@ -10,7 +10,13 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// Reminder windows use the database clock, identical for tenants and admins.
+const reminderSQL = `CASE WHEN r.ends_at<=statement_timestamp() THEN 0
+ WHEN r.ends_at<=statement_timestamp()+interval '24 hours' THEN 1
+ WHEN r.ends_at<=statement_timestamp()+interval '72 hours' THEN 3 ELSE 0 END`
+
 type rental struct {
+	ReminderDays  int       `json:"reminder_days"`
 	Reserved      bool      `json:"reserved"`
 	ID            string    `json:"id"`
 	InstanceID    string    `json:"instance_id"`
@@ -23,15 +29,18 @@ type rental struct {
 }
 
 type poolDevice struct {
-	Maintenance   string     `json:"maintenance_reason"`
-	MaintenanceBy *string    `json:"maintenance_by"`
-	MaintenanceAt *time.Time `json:"maintenance_at"`
-	Reserved      bool       `json:"reserved"`
-	DeviceState   string     `json:"device_state"`
-	FaultKind     string     `json:"fault_kind"`
-	LastFault     string     `json:"last_fault"`
-	FaultAt       *time.Time `json:"fault_at"`
-	RecoveredAt   *time.Time `json:"recovered_at"`
+	PowerAvailable bool       `json:"power_available"`
+	Binding        string     `json:"binding_identity"`
+	ReminderDays   int        `json:"reminder_days"`
+	Maintenance    string     `json:"maintenance_reason"`
+	MaintenanceBy  *string    `json:"maintenance_by"`
+	MaintenanceAt  *time.Time `json:"maintenance_at"`
+	Reserved       bool       `json:"reserved"`
+	DeviceState    string     `json:"device_state"`
+	FaultKind      string     `json:"fault_kind"`
+	LastFault      string     `json:"last_fault"`
+	FaultAt        *time.Time `json:"fault_at"`
+	RecoveredAt    *time.Time `json:"recovered_at"`
 
 	ID             string     `json:"id"`
 	Name           string     `json:"name"`
@@ -58,7 +67,11 @@ func (s *Server) listPool(w http.ResponseWriter, r *http.Request) error {
 	rows, err := s.db.Query(r.Context(), `
 		SELECT i.id,i.name,i.vm_index,h.name,h.id,COALESCE(p.state,'unlisted'),`+readySQL("$1")+`
  AND NOT EXISTS(SELECT 1 FROM instance_power_tasks t WHERE t.instance_id=i.id AND t.status IN ('queued','running'))
- AND NOT EXISTS(SELECT 1 FROM host_jobs j WHERE j.host_id=i.host_id AND j.status IN ('queued','running')),i.auto_discovered,r.id,u.username,r.ends_at,i.state,i.fault_kind,i.last_fault,i.fault_at,i.recovered_at,(h.template_identity IS NOT NULL AND i.vm_index='0'),COALESCE(m.reason,''),operator.username,m.started_at
+ AND NOT EXISTS(SELECT 1 FROM host_jobs j WHERE j.host_id=i.host_id AND j.status IN ('queued','running')),i.auto_discovered,r.id,u.username,r.ends_at,i.state,i.fault_kind,i.last_fault,i.fault_at,i.recovered_at,(h.template_identity IS NOT NULL AND i.vm_index='0'),COALESCE(m.reason,''),operator.username,m.started_at,
+ COALESCE(h.power_control AND h.token_hash IS NOT NULL AND h.discovery_ok AND h.last_seen>$1 AND i.state<>'missing'
+ AND i.binding_identity IS NOT NULL AND NOT EXISTS(SELECT 1 FROM instance_power_tasks t WHERE t.instance_id=i.id AND t.status IN ('queued','running'))
+ AND NOT EXISTS(SELECT 1 FROM host_jobs j WHERE j.host_id=h.id AND j.status IN ('queued','running')),false),
+ COALESCE(i.binding_identity,''),`+reminderSQL+`
  FROM instances i JOIN hosts h ON h.id=i.host_id
  LEFT JOIN instance_maintenance m ON m.instance_id=i.id AND m.ended_at IS NULL
  LEFT JOIN users operator ON operator.id=m.started_by
@@ -76,7 +89,7 @@ func (s *Server) listPool(w http.ResponseWriter, r *http.Request) error {
 	for rows.Next() {
 		var device poolDevice
 		if err := rows.Scan(&device.ID, &device.Name, &device.Index, &device.Host, &device.HostID, &device.State, &device.Ready,
-			&device.AutoDiscovered, &device.RentalID, &device.Tenant, &device.EndsAt, &device.DeviceState, &device.FaultKind, &device.LastFault, &device.FaultAt, &device.RecoveredAt, &device.Reserved, &device.Maintenance, &device.MaintenanceBy, &device.MaintenanceAt); err != nil {
+			&device.AutoDiscovered, &device.RentalID, &device.Tenant, &device.EndsAt, &device.DeviceState, &device.FaultKind, &device.LastFault, &device.FaultAt, &device.RecoveredAt, &device.Reserved, &device.Maintenance, &device.MaintenanceBy, &device.MaintenanceAt, &device.PowerAvailable, &device.Binding, &device.ReminderDays); err != nil {
 			return err
 		}
 		result = append(result, device)
@@ -232,7 +245,8 @@ func (s *Server) issueRental(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Server) updateRentalDeadline(w http.ResponseWriter, r *http.Request) error {
 	var body struct {
-		EndsAt time.Time `json:"ends_at"`
+		Expected *time.Time `json:"expected_ends_at"`
+		EndsAt   time.Time  `json:"ends_at"`
 	}
 	if err := readJSON(w, r, 4096, &body); err != nil {
 		return err
@@ -261,6 +275,9 @@ func (s *Server) updateRentalDeadline(w http.ResponseWriter, r *http.Request) er
 		}
 		if !end.After(now) {
 			return fail(422, "到期时间必须在将来")
+		}
+		if body.Expected != nil && !body.Expected.Equal(oldEnd) && !end.Equal(oldEnd) {
+			return fail(409, "租约期限已变更，请刷新核对")
 		}
 		if end.Equal(oldEnd) {
 			return nil
@@ -294,7 +311,7 @@ func (s *Server) listRentals(w http.ResponseWriter, r *http.Request) error {
 	if account.Role != "tenant" {
 		return fail(403, "需要租户账号")
 	}
-	rows, err := s.db.Query(r.Context(), `SELECT r.id,r.instance_id,i.name,i.vm_index,r.starts_at,r.ends_at,(h.template_identity IS NOT NULL AND i.vm_index='0')
+	rows, err := s.db.Query(r.Context(), `SELECT r.id,r.instance_id,i.name,i.vm_index,r.starts_at,r.ends_at,(h.template_identity IS NOT NULL AND i.vm_index='0'),`+reminderSQL+`
 		FROM rentals r JOIN instances i ON i.id=r.instance_id JOIN hosts h ON h.id=i.host_id
 		WHERE r.tenant_id=$1 AND r.status='active' AND r.ends_at>statement_timestamp() ORDER BY r.ends_at`, account.ID)
 	if err != nil {
@@ -305,7 +322,7 @@ func (s *Server) listRentals(w http.ResponseWriter, r *http.Request) error {
 	for rows.Next() {
 		var entry rental
 		entry.TenantID, entry.TenantName = account.ID, account.Username
-		if err := rows.Scan(&entry.ID, &entry.InstanceID, &entry.InstanceName, &entry.InstanceIndex, &entry.StartsAt, &entry.EndsAt, &entry.Reserved); err != nil {
+		if err := rows.Scan(&entry.ID, &entry.InstanceID, &entry.InstanceName, &entry.InstanceIndex, &entry.StartsAt, &entry.EndsAt, &entry.Reserved, &entry.ReminderDays); err != nil {
 			return err
 		}
 		result = append(result, entry)

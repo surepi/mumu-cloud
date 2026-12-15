@@ -99,6 +99,16 @@ func (s *Server) Handler(webRoot string) (http.Handler, error) {
 		"POST /api/v1/login":                                        s.login,
 		"GET /api/v1/session":                                       s.session,
 		"POST /api/v1/logout":                                       s.logout,
+		"PUT /api/v1/account/password":                              s.changePassword,
+		"PUT /api/v1/admin/users/{user}/password":                   s.changePassword,
+		"GET /api/v1/account/sessions":                              s.listSessions,
+		"DELETE /api/v1/account/sessions/{session}":                 s.revokeSessions,
+		"GET /api/v1/admin/users/{user}/sessions":                   s.listSessions,
+		"DELETE /api/v1/admin/users/{user}/sessions/{session}":      s.revokeSessions,
+		"GET /api/v1/admin/hosts/{host}/operations":                 s.agentOperations,
+		"PUT /api/v1/admin/hosts/{host}/settings":                   s.setAgentSettings,
+		"GET /api/v1/admin/alerts":                                  s.listAlerts,
+		"GET /api/v1/admin/audit":                                   s.listAudit,
 		"GET /api/v1/instances":                                     s.listInstances,
 		"GET /api/v1/instances/{instance}":                          s.getInstance,
 		"POST /api/v1/instances/{instance}/previews":                s.openPreview,
@@ -125,6 +135,7 @@ func (s *Server) Handler(webRoot string) (http.Handler, error) {
 		"POST /api/v1/admin/rentals/{rental}/compensate":            s.compensateRental,
 		"PUT /api/v1/admin/instances/{instance}/maintenance":        s.setMaintenance,
 		"POST /api/v1/admin/rentals":                                s.issueRental,
+		"GET /api/v1/admin/instances/{instance}/power/{task}":       s.getPowerTask,
 		"POST /api/v1/admin/instances/{instance}/power":             s.queuePower,
 		"POST /api/v1/instances/{instance}/power":                   s.queueTenantPower,
 		"PUT /api/v1/admin/rentals/{rental}/ends-at":                s.updateRentalDeadline,
@@ -218,6 +229,7 @@ func contentType(r *http.Request) string {
 }
 
 func (s *Server) Sweep(ctx context.Context) {
+	go s.monitorAlerts(ctx)
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {

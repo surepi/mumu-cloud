@@ -35,6 +35,7 @@ func (s *Server) adminWrite(r *http.Request, change func(pgx.Tx, user) error, co
 }
 
 type host struct {
+	Alias string `json:"alias"`
 	updateDashboard
 	TemplateReady   bool         `json:"template_ready"`
 	RecycleTemplate string       `json:"recycle_template"`
@@ -80,6 +81,10 @@ func (s *Server) listHosts(w http.ResponseWriter, r *http.Request) error {
 		if err := rows.Scan(&h.ID, &h.Name, &last, &h.DiscoveryOK, &h.Version, &h.Enabled, &h.Online, &h.AutoPool,
 			&h.Ops, &h.RecycleTemplate, &h.Manual, &h.Changed, &h.Checked, &h.request, &h.requested, &h.target, &h.started, &h.Detail, &h.TemplateReady, &h.TestedTemplates, &h.JobKind, &h.JobStatus, &h.JobDetail); err != nil {
 			return err
+		}
+		h.Alias = h.Name
+		if h.Ops.DeviceName != "" {
+			h.Name = h.Ops.DeviceName
 		}
 		h.Latest = latest
 		h.classify(h.Version, time.Now())
@@ -133,10 +138,13 @@ func (s *Server) createHost(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	body.Name = strings.TrimSpace(body.Name)
+	key, value := id(), token()
+	if body.Name == "" {
+		body.Name = "Windows-" + key[:8]
+	}
 	if !short(body.Name, 120) {
 		return fail(422, "请输入主机名称")
 	}
-	key, value := id(), token()
 	ctx := r.Context()
 	if err := s.adminWrite(r, func(tx pgx.Tx, actor user) error {
 		if _, err := tx.Exec(ctx, `INSERT INTO hosts (id,name,token_hash) VALUES($1,$2,$3)`, key, body.Name, digest(value)); err != nil {

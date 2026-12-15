@@ -24,6 +24,10 @@ func (s *Server) queueTenantPower(w http.ResponseWriter, r *http.Request) error 
 func (s *Server) queuePowerFor(w http.ResponseWriter, r *http.Request, tenant bool) error {
 	var body struct {
 		Action string `json:"action"`
+		Batch  *struct {
+			Rental  string `json:"rental_id"`
+			Binding string `json:"binding_identity"`
+		} `json:"batch"`
 	}
 	if err := readJSON(w, r, 4096, &body); err != nil {
 		return err
@@ -81,10 +85,31 @@ func (s *Server) queuePowerFor(w http.ResponseWriter, r *http.Request, tenant bo
 		if s.agentUpdating(hostID, time.Now()) {
 			return fail(409, "Agent 正在更新，请稍后重试")
 		}
+		var batchRental *string
+		if body.Batch != nil {
+			batchRental = &body.Batch.Rental
+			if tenant || binding == nil || *binding != body.Batch.Binding {
+				return fail(409, "实例绑定已改变")
+			}
+			var eligible bool
+			err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM instances i JOIN hosts h ON h.id=i.host_id
+ LEFT JOIN rental_pool p ON p.instance_id=i.id LEFT JOIN rentals r ON r.instance_id=i.id AND r.status='active'
+ WHERE i.id=$1 AND (h.template_identity IS NULL OR i.vm_index<>'0')
+ AND COALESCE(r.id,'')=$2 AND COALESCE(p.state,'')<>'retired'
+ AND NOT EXISTS(SELECT 1 FROM instance_maintenance m WHERE m.instance_id=i.id AND m.ended_at IS NULL)
+ AND NOT EXISTS(SELECT 1 FROM host_jobs j WHERE j.host_id=h.id AND j.status IN ('queued','running'))
+ AND (($3='launch' AND i.state='stopped') OR ($3<>'launch' AND i.state IN ('ready','unknown'))))`, device, body.Batch.Rental, body.Action).Scan(&eligible)
+			if err != nil {
+				return err
+			}
+			if !eligible {
+				return fail(409, "设备、租约或维护状态已改变，请重新核对")
+			}
+		}
 		inserted, err := tx.Exec(ctx, `
-			INSERT INTO instance_power_tasks(id,instance_id,run_id,action,status,source,rental_id,binding_identity)
-			VALUES($1,$2,$3,$4,'queued',$5,$6,$7) ON CONFLICT DO NOTHING`,
-			task, device, *run, body.Action, source, rentalID, binding)
+			INSERT INTO instance_power_tasks(id,instance_id,run_id,action,status,source,rental_id,binding_identity,batch_rental)
+			VALUES($1,$2,$3,$4,'queued',$5,$6,$7,$8) ON CONFLICT DO NOTHING`,
+			task, device, *run, body.Action, source, rentalID, binding, batchRental)
 		if err != nil {
 			return err
 		}
@@ -143,6 +168,12 @@ func (s *Server) claimPower(w http.ResponseWriter, r *http.Request) error {
 			JOIN hosts h ON h.id=i.host_id LEFT JOIN rentals r ON r.id=t.rental_id
 			WHERE i.host_id=$1 AND i.state<>'missing' AND t.status='queued'
 			AND (t.binding_identity IS NULL OR t.binding_identity=i.binding_identity)
+ AND (t.batch_rental IS NULL OR (
+  t.batch_rental=COALESCE((SELECT id FROM rentals WHERE instance_id=i.id AND status='active' AND ends_at>clock_timestamp()),'')
+  AND NOT EXISTS(SELECT 1 FROM instance_maintenance m WHERE m.instance_id=i.id AND m.ended_at IS NULL)
+  AND NOT EXISTS(SELECT 1 FROM rental_pool p WHERE p.instance_id=i.id AND p.state='retired')
+  AND (h.template_identity IS NULL OR i.vm_index<>'0')
+  AND ((t.action='launch' AND i.state='stopped') OR (t.action<>'launch' AND i.state IN ('ready','unknown')))))
 			AND ((t.source='admin' AND t.run_id=$2 AND t.requested_at>$3)
 			  OR (t.source='tenant' AND t.run_id=$2 AND t.requested_at>$3 AND h.tenant_power
 			    AND r.status='active' AND r.ends_at>clock_timestamp())
@@ -266,4 +297,20 @@ func (s *Server) expirePowerTasks(ctx context.Context) error {
 		INSERT INTO audit(occurred,actor,action,target)
 		SELECT clock_timestamp(),'system','power.shutdown.queued',instance_id||'/'||id FROM queued`)
 	return err
+}
+
+func (s *Server) getPowerTask(w http.ResponseWriter, r *http.Request) error {
+	if _, err := s.identify(r, false, true); err != nil {
+		return err
+	}
+	var status, detail string
+	err := s.db.QueryRow(r.Context(), `SELECT status,detail FROM instance_power_tasks WHERE id=$1 AND instance_id=$2`, r.PathValue("task"), r.PathValue("instance")).Scan(&status, &detail)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fail(404, "电源任务不存在")
+	}
+	if err != nil {
+		return err
+	}
+	writeJSON(w, 200, map[string]string{"status": status, "detail": detail})
+	return nil
 }
