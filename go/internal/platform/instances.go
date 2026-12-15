@@ -16,18 +16,17 @@ const instanceSelect = `
 	    CASE WHEN h.token_hash IS NULL OR h.last_seen IS NULL OR h.last_seen<=$1 OR NOT h.discovery_ok
 	         THEN 'unknown' ELSE i.state END AS state,
 	    i.capture_state, EXISTS(SELECT 1 FROM rental_pool p WHERE p.instance_id=i.id) AS pooled,
-	    COALESCE(($2='admin' OR ($2='tenant' AND h.tenant_power AND i.binding_identity IS NOT NULL))
+	    COALESCE($2='admin'
 	        AND h.power_control AND h.discovery_ok AND h.token_hash IS NOT NULL
 	        AND h.last_seen>$1 AND i.state<>'missing', false),
 	    COALESCE(power.action,''), COALESCE(power.status,''), COALESCE(power.detail,''),
-	    h.input_control AND $2 IN ('admin','tenant')
+	    h.input_control,
+     h.input_control AND COALESCE(h.agent_info->>'shortcuts'='true',false),
+     h.input_control AND COALESCE(h.agent_info->>'clipboard'='true',false)
 	FROM instances i JOIN hosts h ON h.id=i.host_id
 	LEFT JOIN LATERAL (
 	    SELECT action,status,detail FROM instance_power_tasks
-	    WHERE instance_id=i.id AND ($2='admin' OR ($2='tenant' AND EXISTS (
-	        SELECT 1 FROM rentals r WHERE r.id=instance_power_tasks.rental_id AND r.tenant_id=$3
-	        AND r.status='active' AND r.ends_at>statement_timestamp()
-	    ))) ORDER BY requested_at DESC,id DESC LIMIT 1
+	    WHERE instance_id=i.id AND $2='admin' ORDER BY requested_at DESC,id DESC LIMIT 1
 	) power ON true`
 
 var scope = instanceScope("$2", "$3")
@@ -48,6 +47,7 @@ type namedID struct {
 }
 
 type instance struct {
+	Clipboard    bool     `json:"clipboard,omitempty"`
 	ID           string   `json:"id"`
 	HostID       string   `json:"host_id"`
 	Name         string   `json:"name"`
@@ -66,16 +66,22 @@ type instance struct {
 	PowerAction  string   `json:"power_action,omitempty"`
 	PowerStatus  string   `json:"power_status,omitempty"`
 	PowerDetail  string   `json:"power_detail,omitempty"`
+	Shortcuts    bool     `json:"shortcuts,omitempty"`
 	InputControl bool     `json:"input_control,omitempty"`
 }
 
-func (s *Server) scanInstance(row pgx.Row) (instance, error) {
+func (s *Server) scanInstance(actor user, row pgx.Row) (instance, error) {
 	var value instance
 	var seen, hostSeen *time.Time
 	if err := row.Scan(&value.ID, &value.HostID, &value.Name, &value.Index, &seen, &value.HostName, &hostSeen,
 		&value.DiscoveryOK, &value.Online, &value.State, &value.CaptureState, &value.Pooled,
-		&value.PowerControl, &value.PowerAction, &value.PowerStatus, &value.PowerDetail, &value.InputControl); err != nil {
+		&value.PowerControl, &value.PowerAction, &value.PowerStatus, &value.PowerDetail, &value.InputControl, &value.Shortcuts, &value.Clipboard); err != nil {
 		return value, err
+	}
+	if !actor.canControl() {
+		value.Clipboard = false
+		value.InputControl = false
+		value.Shortcuts = false
 	}
 	value.Seen, value.HostSeen = epoch(seen), epoch(hostSeen)
 	if value.State == "ready" {
@@ -142,7 +148,7 @@ func (s *Server) listInstances(w http.ResponseWriter, r *http.Request) error {
 	defer rows.Close()
 	items := []instance{}
 	for rows.Next() {
-		value, err := s.scanInstance(rows)
+		value, err := s.scanInstance(user, rows)
 		if err != nil {
 			return err
 		}
@@ -173,7 +179,7 @@ func (s *Server) listInstances(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) findInstance(ctx context.Context, user user, key string, now time.Time) (instance, error) {
-	result, err := s.scanInstance(s.db.QueryRow(ctx, instanceSelect+` WHERE `+scope+` AND i.id=$4`,
+	result, err := s.scanInstance(user, s.db.QueryRow(ctx, instanceSelect+` WHERE `+scope+` AND i.id=$4`,
 		now.Add(-hostTTL), user.Role, user.ID, key))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, fail(404, "实例不可用")

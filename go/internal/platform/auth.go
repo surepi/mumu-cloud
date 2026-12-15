@@ -20,13 +20,18 @@ import (
 )
 
 type user struct {
-	ID       string `json:"id"`
-	Username string `json:"username"`
-	Role     string `json:"role"`
-	Enabled  bool   `json:"enabled"`
-	session  string
-	csrf     string
-	expires  time.Time
+	TenantControl bool   `json:"tenant_control"`
+	ID            string `json:"id"`
+	Username      string `json:"username"`
+	Role          string `json:"role"`
+	Enabled       bool   `json:"enabled"`
+	session       string
+	csrf          string
+	expires       time.Time
+}
+
+func (u user) canControl() bool {
+	return u.Role == "admin" || u.Role == "tenant" && u.TenantControl
 }
 
 type credentials struct {
@@ -95,10 +100,10 @@ func (s *Server) identify(r *http.Request, mutation, admin bool) (user, error) {
 		return result, fail(401, "请登录")
 	}
 	result.session = digest(cookie.Value)
-	err = s.db.QueryRow(r.Context(), `SELECT u.id,u.username,u.role,u.enabled,s.csrf,s.expires
+	err = s.db.QueryRow(r.Context(), `SELECT u.id,u.username,u.role,u.enabled,u.tenant_control,s.csrf,s.expires
 		FROM sessions s JOIN users u ON u.id=s.user_id
 		WHERE s.token_hash=$1 AND s.expires>$2 AND u.enabled`, result.session, time.Now()).
-		Scan(&result.ID, &result.Username, &result.Role, &result.Enabled, &result.csrf, &result.expires)
+		Scan(&result.ID, &result.Username, &result.Role, &result.Enabled, &result.TenantControl, &result.csrf, &result.expires)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, fail(401, "请登录")
 	}

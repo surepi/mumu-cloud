@@ -24,6 +24,7 @@ const blank = () => ({
   instance: '',
   target: '',
 })
+const expanded = ref(false)
 const filters = ref(blank()),
   page = ref(1),
   query = ref(''),
@@ -45,6 +46,8 @@ const groups: Record<string, string> = {
   grant: '授权',
 }
 const actions: Record<string, string> = {
+  control_enabled: '允许屏幕操控和双向剪贴板',
+  control_disabled: '关闭屏幕操控和双向剪贴板',
   issued: '发租',
   transferred: '换机',
   compensated: '故障补偿',
@@ -100,6 +103,7 @@ function apply() {
       params.set(key, key === 'from' || key === 'to' ? new Date(value).toISOString() : value.trim())
   }
   query.value = params.toString()
+  expanded.value = false
   if (page.value === 1) void refresh()
   else page.value = 1
 }
@@ -111,13 +115,21 @@ function clear() {
 <template>
   <Page
     :error="error"
-    :ready="true"
+    :ready="!!data"
     :pending="pending"
     subtitle="按本地时间查询。复制目标中的任务编号，可追踪请求和执行结果。"
     @refresh="refresh"
   >
     <article class="card">
-      <form class="actions filters" @submit.prevent="apply">
+      <button
+        class="audit-toggle bordered"
+        :aria-expanded="expanded"
+        aria-controls="audit-filters"
+        @click="expanded = !expanded"
+      >
+        {{ expanded ? '收起筛选' : '筛选日志' }}{{ query ? ' · 已筛选' : '' }}
+      </button>
+      <form id="audit-filters" class="actions filters" :class="{ expanded }" @submit.prevent="apply">
         <label>
           开始
           <input type="datetime-local" v-model="filters.from" />
@@ -144,7 +156,7 @@ function clear() {
         <button class="bordered" type="button" @click="clear">清空</button>
       </form>
       <div class="scroll" v-if="data">
-        <table>
+        <table class="records audit">
           <thead>
             <tr>
               <th>时间</th>
@@ -156,17 +168,17 @@ function clear() {
           </thead>
           <tbody>
             <tr v-for="e in data.items" :key="e.id">
-              <td>{{ date(e.occurred) }}</td>
-              <td>{{ e.actor }}</td>
-              <td>
+              <td data-label="时间">{{ date(e.occurred) }}</td>
+              <td data-label="操作者">{{ e.actor }}</td>
+              <td data-label="操作">
                 {{ actionName(e.action) }}
                 <small>{{ e.action }}</small>
               </td>
-              <td>
+              <td data-label="账号与设备">
                 {{ e.accounts || '—' }}
                 <small>{{ e.devices || e.hosts }}</small>
               </td>
-              <td class="target">{{ e.target }}</td>
+              <td data-label="目标编号" class="target">{{ e.target }}</td>
             </tr>
           </tbody>
         </table>
@@ -177,7 +189,23 @@ function clear() {
   </Page>
 </template>
 <style scoped>
-.target {
+.audit-toggle {
+  display: none;
+}
+@media (max-width: 850px) {
+  .audit-toggle {
+    display: flex;
+    width: 100%;
+    margin-bottom: 12px;
+  }
+  #audit-filters:not(.expanded) {
+    display: none;
+  }
+  #audit-filters button {
+    flex: 1;
+  }
+}
+td.target {
   white-space: normal;
   overflow-wrap: anywhere;
   min-width: 14rem;

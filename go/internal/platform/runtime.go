@@ -3,10 +3,11 @@ package platform
 import "time"
 
 type preview struct {
-	instance string
-	session  string
-	user     string
-	expires  time.Time
+	inputEpoch uint64
+	instance   string
+	session    string
+	user       string
+	expires    time.Time
 }
 
 type capture struct {
@@ -38,7 +39,7 @@ func newRuntime() runtimeState {
 
 func (r *runtimeState) open(instance string, user user, now time.Time) string {
 	key := id()
-	r.previews[key] = preview{instance, user.session, user.ID, minTime(now.Add(previewTTL), user.expires)}
+	r.previews[key] = preview{instance: instance, session: user.session, user: user.ID, expires: minTime(now.Add(previewTTL), user.expires)}
 	if r.viewers[instance] == nil {
 		r.viewers[instance] = make(map[string]bool)
 	}

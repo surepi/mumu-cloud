@@ -54,6 +54,24 @@ function create() {
     await refresh()
   }, '账号已添加')
 }
+function control(u: User) {
+  const enabled = !u.tenant_control
+  if (
+    !confirm(
+      enabled
+        ? '允许 ' + u.username + ' 操控当前及以后租用的所有云手机，并读写剪贴板？不含开关机和重启。'
+        : '关闭 ' + u.username + ' 的屏幕操控和双向剪贴板？该租户仍可观看。',
+    )
+  )
+    return
+  void run(
+    async () => {
+      await api('/admin/users/' + u.id + '/control', 'PUT', { enabled })
+      await refresh()
+    },
+    enabled ? '已允许操控' : '已切换为仅观看',
+  )
+}
 function toggle(u: User) {
   if (
     confirm(
@@ -87,7 +105,7 @@ function manage(u: User) {
     :error="error"
     :pending="pending"
     :ready="!!data"
-    subtitle="租户通过租约访问云手机，观看者按实例授权。"
+    subtitle="租户默认仅观看。开启屏幕操控时，双向剪贴板一并开放。"
     @refresh="refresh"
   >
     <template #actions>
@@ -97,25 +115,41 @@ function manage(u: User) {
       </button>
     </template>
     <div class="card scroll">
-      <table>
+      <table class="records users">
         <thead>
           <tr>
             <th>用户名</th>
             <th>账号类型</th>
             <th>状态</th>
+            <th>屏幕操控</th>
             <th>操作</th>
           </tr>
         </thead>
         <tbody>
           <tr v-for="u in data?.users" :key="u.id">
-            <td>
+            <td data-label="用户名">
               <strong>{{ u.username }}</strong>
             </td>
-            <td>{{ u.role === 'tenant' ? '租户' : '观看者' }}</td>
-            <td>
+            <td data-label="账号类型">{{ u.role === 'tenant' ? '租户' : '观看者' }}</td>
+            <td data-label="状态">
               <span :class="['tag', u.enabled ? 'ok' : '']">{{ u.enabled ? '已启用' : '已停用' }}</span>
             </td>
-            <td>
+            <td data-label="屏幕操控">
+              <button
+                v-if="u.role === 'tenant'"
+                role="switch"
+                :aria-label="u.username + ' 屏幕操控'"
+                :aria-checked="!!u.tenant_control"
+                :disabled="busy || (!u.enabled && !u.tenant_control)"
+                class="permission"
+                @click="control(u)"
+              >
+                <span aria-hidden="true"></span>
+                {{ u.tenant_control ? '允许操控' : '仅观看' }}
+              </button>
+              <small v-else>仅观看</small>
+            </td>
+            <td data-label="操作">
               <div class="actions">
                 <button v-if="u.role === 'tenant'" class="link" @click="tenant = u">租户详情</button>
                 <button v-if="u.role === 'viewer'" class="link" @click="manage(u)">实例授权</button>
@@ -183,3 +217,28 @@ function manage(u: User) {
     <p v-else>{{ error || '正在加载…' }}</p>
   </Modal>
 </template>
+
+<style scoped>
+.permission {
+  white-space: nowrap;
+  align-items: center;
+}
+.permission span {
+  display: inline-flex;
+  padding: 3px;
+  width: 32px;
+  background: #697689;
+  border-radius: 14px;
+}
+.permission span::before {
+  content: '';
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: white;
+}
+.permission[aria-checked='true'] span {
+  justify-content: flex-end;
+  background: #147457;
+}
+</style>

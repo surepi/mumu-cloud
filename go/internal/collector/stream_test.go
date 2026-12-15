@@ -19,7 +19,7 @@ func (closingSource) StreamVideo(ctx context.Context, _ Device, _ func([]byte) e
 	<-ctx.Done()
 	return net.ErrClosed
 }
-func (m closingSource) StreamInteractive(ctx context.Context, d Device, send func([]byte) error, _ <-chan video.Input) error {
+func (m closingSource) StreamInteractive(ctx context.Context, d Device, send func([]byte) error, _ <-chan video.Input, _ func(video.ClipboardReply)) error {
 	return m.StreamVideo(ctx, d, send)
 }
 

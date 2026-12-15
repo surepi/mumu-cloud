@@ -3,14 +3,19 @@ package platform
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"mumu-cloud/internal/hostops"
+	"mumu-cloud/internal/video"
 )
 
 func TestTemplateReplacementAndExpiryAfterAgentReconnect(t *testing.T) {
@@ -40,9 +45,9 @@ func TestTemplateReplacementAndExpiryAfterAgentReconnect(t *testing.T) {
 		map[string]string{"name": "operations-host"}, nil, 201))
 	agent.token = host["token"]
 	report := report{
-		RunID: id(), Version: "test", Power: true, TenantPower: true, AutoShutdown: true,
+		RunID: id(), Version: "test", Power: true, Video: true, Input: true, TenantPower: true, AutoShutdown: true,
 		Bindings:  map[string]string{"old": "1000"},
-		Ops:       hostops.Info{Power: true, Templates: []string{"clean"}, Metrics: &hostops.Metrics{DiskUsed: 90, DiskTotal: 100}},
+		Ops:       hostops.Info{Power: true, Clipboard: true, Templates: []string{"clean"}, Metrics: &hostops.Metrics{DiskUsed: 90, DiskTotal: 100}},
 		Instances: []reportedInstance{{Local: "old", Name: "Old", Index: "0", State: "ready"}},
 	}
 	sync := func() { agent.request(t, "POST", "/agent/v1/sync", report, nil, 200) }
@@ -68,11 +73,136 @@ func TestTemplateReplacementAndExpiryAfterAgentReconnect(t *testing.T) {
 	hostJobs := "/api/v1/admin/hosts/" + host["id"] + "/jobs"
 	admin.request(t, "POST", hostJobs, map[string]string{"kind": "restart"}, nil, 409)
 	tenantPower := "/api/v1/instances/" + old + "/power"
-	renter.request(t, "POST", tenantPower, map[string]string{"action": "shutdown"}, nil, 422)
-	renter.request(t, "POST", tenantPower, map[string]string{"action": "launch"}, nil, 202)
+	view := decode[instance](t, renter.request(t, "GET", "/api/v1/instances/"+old, nil, nil, 200))
+	if view.InputControl || view.PowerControl || view.Clipboard {
+		t.Fatal("tenant control advertised")
+	}
+	if !items.Items[0].InputControl || !items.Items[0].PowerControl {
+		t.Fatal("admin controls missing")
+	}
+	preview := decode[map[string]string](t, renter.request(t, "POST", "/api/v1/instances/"+old+"/previews", nil, nil, 201))
+	path := "/api/v1/previews/" + preview["id"]
+	for _, kind := range []string{"back", "home", "text", "tap", "swipe"} {
+		renter.request(t, "POST", path+"/input", map[string]any{"kind": kind, "text": "test", "width": 64, "height": 64}, nil, 403)
+	}
+	renter.request(t, "POST", path+"/clipboard", map[string]string{"kind": "clipboard_get"}, nil, 403)
+	renter.request(t, "POST", path+"/clipboard", map[string]string{"kind": "clipboard_set", "text": "no"}, nil, 403)
+	permission := "/api/v1/admin/users/" + tenant["id"] + "/control"
+	on := map[string]bool{"enabled": true}
+	renter.request(t, "PUT", permission, on, nil, 403)
+	admin.request(t, "PUT", permission, map[string]bool{}, nil, 422)
+	admin.request(t, "PUT", permission, on, nil, 204)
+	checkPermission := func(want bool) {
+		listed := decode[rentalListing](t, renter.request(t, "GET", "/api/v1/instances", nil, nil, 200))
+		if len(listed.Items) != 1 || listed.Items[0].InputControl != want || listed.Items[0].PowerControl || listed.Items[0].Clipboard != want {
+			t.Fatal("tenant permission mismatch", listed.Items)
+		}
+	}
+	checkPermission(true)
+	renter.request(t, "POST", path+"/input", map[string]string{"kind": "clipboard_get", "clipboard_id": id()}, nil, 422)
+	body := agent.request(t, "POST", "/agent/v1/sync", report, nil, 200)
+	tasks := decode[struct{ Tasks []assignment }](t, body).Tasks
+	if len(tasks) != 1 {
+		t.Fatal(tasks)
+	}
+	dial := func(path string, c *http.Client, h http.Header) *websocket.Conn {
+		conn, _, err := websocket.Dial(ctx, server.URL+path, &websocket.DialOptions{HTTPClient: c, HTTPHeader: h})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.CloseNow() })
+		return conn
+	}
+	browser := dial(path+"/video", renter.client, http.Header{"Origin": {server.URL}})
+	publisher := dial("/agent/v1/instances/old/video", agent.client, http.Header{"Authorization": {"Bearer " + agent.token}, "X-Capture-Task": {tasks[0].ID}})
+	input := map[string]string{"kind": "home"}
+	renter.request(t, "POST", path+"/input", input, nil, 204)
+	deadline, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	kind, raw, err := publisher.Read(deadline)
+	if err != nil || kind != websocket.MessageText || decode[map[string]string](t, raw)["kind"] != "home" {
+		t.Fatal("input not delivered", err)
+	}
+	renter.request(t, "POST", tenantPower, map[string]string{"action": "restart"}, nil, 403)
+	for _, action := range []string{"clipboard_set", "clipboard_get", "revoke"} {
+		payload := map[string]string{"kind": "clipboard_get"}
+		want := 200
+		if action == "clipboard_set" {
+			payload = map[string]string{"kind": action, "text": "你好"}
+			want = 204
+		}
+		if action == "revoke" {
+			want = 403
+		}
+		data, _ := json.Marshal(payload)
+		req, err := http.NewRequest("POST", server.URL+path+"/clipboard", bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", renter.csrf)
+		responses := make(chan *http.Response, 1)
+		go func() { resp, _ := renter.client.Do(req); responses <- resp }()
+		kind, raw, err := publisher.Read(deadline)
+		if err != nil || kind != websocket.MessageText {
+			t.Fatal("no clipboard command", err)
+		}
+		cmd := decode[video.Input](t, raw)
+		if !cmd.ClipboardRequest() || cmd.Kind != payload["kind"] || cmd.Text != payload["text"] {
+			t.Fatal("invalid clipboard command")
+		}
+		if action == "revoke" {
+			renter.request(t, "POST", path+"/clipboard", payload, nil, 429)
+			admin.request(t, "PUT", permission, map[string]bool{"enabled": false}, nil, 204)
+		}
+		reply := video.ClipboardReply{ID: cmd.ClipboardID}
+		if action != "clipboard_set" {
+			reply.Text = "你好"
+		}
+		buf, _ := json.Marshal(reply)
+		if err := publisher.Write(deadline, websocket.MessageText, buf); err != nil {
+			t.Fatal(err)
+		}
+		resp := <-responses
+		if resp == nil {
+			t.Fatal("no response")
+		}
+		result, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != want || resp.Header.Get("Cache-Control") != "no-store" || bytes.Contains(result, []byte("你好")) != (want == 200) {
+			t.Fatal("unexpected clipboard response", resp.StatusCode)
+		}
+	}
+	checkPermission(false)
+	renter.request(t, "POST", path+"/input", input, nil, 403)
+	renter.request(t, "POST", path+"/clipboard", map[string]string{"kind": "clipboard_get"}, nil, 403)
+	renter.request(t, "POST", path+"/clipboard", map[string]string{"kind": "clipboard_set", "text": "no"}, nil, 403)
+	renter.request(t, "PUT", path, nil, nil, 204)
+	packet := []byte{0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 5}
+	if err := publisher.Write(deadline, websocket.MessageBinary, packet); err != nil {
+		t.Fatal(err)
+	}
+	if _, raw, err := browser.Read(deadline); err != nil || !bytes.Equal(packet, raw) {
+		t.Fatal("permission change interrupted viewing", err)
+	}
+	var count int
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM audit WHERE action LIKE 'tenant.control_%' AND target=$1", tenant["id"]).Scan(&count); err != nil || count != 2 {
+		t.Fatal(count, err)
+	}
+	browser.CloseNow()
+	publisher.CloseNow()
+	renter.request(t, "DELETE", path, nil, nil, 204)
+	adminPower := "/api/v1/admin/instances/" + old + "/power"
+	for _, action := range []string{"launch", "restart", "shutdown"} {
+		for _, url := range []string{tenantPower, adminPower} {
+			renter.request(t, "POST", url, map[string]string{"action": action}, nil, 403)
+		}
+	}
+	agent.request(t, "POST", "/agent/v1/power/claim", runData(), nil, 204)
+	admin.request(t, "POST", adminPower, map[string]string{"action": "launch"}, nil, 202)
 	task := decode[map[string]any](t, agent.request(t, "POST", "/agent/v1/power/claim", runData(), nil, 200))
 	if task["action"] != "launch" || task["binding_identity"] != "1000" {
-		t.Fatalf("unexpected tenant power task: %+v", task)
+		t.Fatalf("unexpected admin power task: %+v", task)
 	}
 	finishPower := func(taskID string) {
 		agent.request(t, "PUT", "/agent/v1/power/"+taskID, map[string]string{"run_id": report.RunID, "status": "succeeded"}, nil, 204)
@@ -91,7 +221,7 @@ func TestTemplateReplacementAndExpiryAfterAgentReconnect(t *testing.T) {
 	if err := app.expirePowerTasks(ctx); err != nil {
 		t.Fatal(err)
 	}
-	renter.request(t, "POST", tenantPower, map[string]string{"action": "launch"}, nil, 404)
+	renter.request(t, "POST", tenantPower, map[string]string{"action": "launch"}, nil, 403)
 	agent.request(t, "POST", "/agent/v1/power/claim", runData(), nil, 409)
 	report.RunID = id()
 	sync()

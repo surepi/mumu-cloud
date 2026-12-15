@@ -57,14 +57,14 @@ func (m *MuMu) CheckVideo(ctx context.Context, device Device) error {
 }
 
 func (m *MuMu) StreamVideo(ctx context.Context, device Device, send func([]byte) error) error {
-	return m.streamVideo(ctx, device, send, nil)
+	return m.streamVideo(ctx, device, send, nil, nil)
 }
 
-func (m *MuMu) StreamInteractive(ctx context.Context, device Device, send func([]byte) error, inputs <-chan video.Input) error {
-	return m.streamVideo(ctx, device, send, inputs)
+func (m *MuMu) StreamInteractive(ctx context.Context, device Device, send func([]byte) error, inputs <-chan video.Input, reply func(video.ClipboardReply)) error {
+	return m.streamVideo(ctx, device, send, inputs, reply)
 }
 
-func (m *MuMu) streamVideo(ctx context.Context, device Device, send func([]byte) error, inputs <-chan video.Input) error {
+func (m *MuMu) streamVideo(ctx context.Context, device Device, send func([]byte) error, inputs <-chan video.Input, reply func(video.ClipboardReply)) error {
 	if err := m.verifyCaptureTarget(ctx, device); err != nil {
 		return err
 	}
@@ -127,7 +127,7 @@ func (m *MuMu) streamVideo(ctx context.Context, device Device, send func([]byte)
 		defer control.Close()
 		inputCtx, endInput := context.WithCancel(ctx)
 		defer endInput()
-		go writeScrcpyInputs(inputCtx, control, inputs)
+		go writeScrcpyInputs(inputCtx, control, inputs, reply)
 	}
 	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer stop()

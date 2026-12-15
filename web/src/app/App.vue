@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { watch, computed, ref } from 'vue'
+import { watch, computed, ref, nextTick } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import {
   Server,
@@ -19,6 +19,7 @@ import {
 import { api, useAuth, notice, failed, useAction } from '../api'
 import AdminAlerts from '../features/AdminAlerts.vue'
 import AccountSecurity from '../features/AccountSecurity.vue'
+const navigation = ref<HTMLElement>()
 const security = ref(false)
 const auth = useAuth(),
   router = useRouter(),
@@ -49,9 +50,18 @@ watch(
 )
 watch(
   () => route.path,
-  () => {
+  async () => {
     notice.value = ''
+    await nextTick()
+    const nav = navigation.value
+    const item = nav?.querySelector<HTMLElement>('[aria-current="page"]')
+    if (nav && item && nav.scrollWidth > nav.clientWidth) {
+      const left = item.getBoundingClientRect().left - nav.getBoundingClientRect().left
+      if (left < 0 || left + item.offsetWidth > nav.clientWidth)
+        nav.scrollLeft += left - (nav.clientWidth - item.offsetWidth) / 2
+    }
   },
+  { immediate: true },
 )
 function logout() {
   void run(async () => {
@@ -74,7 +84,7 @@ function logout() {
         MuMu 云管
       </div>
       <p class="navTitle">工作空间</p>
-      <nav>
+      <nav ref="navigation" aria-label="工作空间">
         <RouterLink v-for="r in links" :key="r.path" :to="r.path">
           <component :is="icons[r.path.split('/').pop()!]" />
           {{ r.meta?.title }}

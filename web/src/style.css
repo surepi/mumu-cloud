@@ -395,7 +395,8 @@ nav {
   display: grid;
   gap: 6px;
 }
-nav a, nav button.link {
+nav a,
+nav button.link {
   color: #566681;
   gap: 13px;
   padding: 13px 16px;
@@ -406,7 +407,8 @@ nav a, nav button.link {
 nav a:hover {
   background: #f7f9ff;
 }
-nav .router-link-active {
+nav a.router-link-active,
+nav a.router-link-active:hover {
   background: #edf2ff;
   color: var(--blue);
 }
@@ -904,7 +906,8 @@ dialog textarea {
     overflow: auto;
     padding-bottom: 10px;
   }
-  nav a, nav button.link {
+  nav a,
+  nav button.link {
     padding: 9px 12px;
     gap: 6px;
   }
@@ -1034,4 +1037,230 @@ dialog textarea {
   .profile {
     gap: 2px;
   }
+}
+.preview .quick {
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 3px;
+}
+.preview .quick button {
+  min-width: 34px;
+  padding: 7px;
+}
+.screen .control {
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+
+/* Keep controls usable when a table no longer fits beside the navigation. */
+.select-all {
+  display: inline-flex;
+  align-items: center;
+}
+.select-all span {
+  display: none;
+}
+input[type='checkbox'] {
+  min-height: 0;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  vertical-align: middle;
+  accent-color: var(--blue);
+}
+aside {
+  overflow-y: auto;
+}
+nav button.link {
+  justify-content: flex-start;
+}
+dialog {
+  max-width: calc(100% - 24px);
+  overflow-wrap: anywhere;
+}
+dialog .stack,
+dialog label,
+.offer form {
+  grid-template-columns: minmax(0, 1fr);
+}
+.alert .link {
+  margin-left: 8px;
+  min-height: 0;
+}
+.preview .row > strong {
+  min-width: 0;
+}
+.preview .row .actions {
+  flex-shrink: 0;
+}
+.preview.full {
+  overflow: auto;
+}
+.full .screen {
+  min-height: 100px;
+}
+.records.rentals td:nth-child(2) {
+  white-space: normal;
+  min-width: 130px;
+  max-width: 280px;
+}
+.records.rentals td:last-child {
+  min-width: 190px;
+}
+.records.rentals .actions {
+  gap: 2px 12px;
+}
+@media (max-width: 850px) {
+  aside {
+    overflow: visible;
+  }
+  nav {
+    scroll-padding-inline: 8px;
+  }
+  nav > * {
+    flex-shrink: 0;
+  }
+  .heading > .actions {
+    gap: 6px;
+  }
+  .heading > .actions > * {
+    padding-inline: 10px;
+  }
+  .pager {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .records,
+  .records tbody,
+  .records thead {
+    display: block;
+    white-space: normal;
+  }
+  .records thead th {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .records.rentals thead th:first-child {
+    position: static;
+    display: block;
+    width: auto;
+    height: auto;
+    padding: 8px;
+    clip-path: none;
+    border-radius: 8px;
+  }
+  .select-all span {
+    display: inline;
+  }
+  .records tbody tr {
+    display: grid;
+    gap: 9px;
+    padding: 16px 5px;
+    border-bottom: 1px solid var(--line);
+  }
+  .records tbody tr:last-child {
+    border-bottom: 0;
+  }
+  .records tbody tr td,
+  .records.rentals tbody td:nth-child(2),
+  .records.rentals tbody td:last-child {
+    display: grid;
+    grid-template-columns: 6.7em minmax(0, 1fr);
+    gap: 2px 8px;
+    align-items: center;
+    min-width: 0;
+    max-width: none;
+    padding: 0;
+    border: 0;
+    overflow-wrap: anywhere;
+  }
+  .records td::before {
+    content: attr(data-label);
+    color: #61708a;
+    grid-column: 1;
+    align-self: start;
+  }
+  .records td > * {
+    grid-column: 2;
+    justify-self: start;
+    max-width: 100%;
+  }
+  .records td > .actions {
+    grid-column: 1/-1;
+    width: 100%;
+    gap: 4px 14px;
+  }
+  .records td:has(> .actions)::before {
+    display: none;
+  }
+  .records .actions button {
+    min-height: 40px;
+  }
+  .records td .permission {
+    padding: 0;
+    min-height: 32px;
+  }
+  .records input[type='checkbox'] {
+    margin: 0;
+  }
+  .records .tag {
+    white-space: normal;
+  }
+  .records td.target {
+    min-width: 0;
+  }
+  .filters label {
+    min-width: 0;
+    max-width: 100%;
+  }
+}
+@media (max-width: 480px) {
+  .filters .actions {
+    width: 100%;
+  }
+  .filters input,
+  .filters label {
+    min-width: 0;
+    width: 100%;
+  }
+  .filters select {
+    min-width: 0;
+  }
+  .heading {
+    gap: 10px;
+  }
+  .heading > .actions {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+  .heading > .actions .primary {
+    flex: 1;
+  }
+  .metrics .stat {
+    gap: 8px;
+    padding: 12px;
+  }
+  .metrics .symbol {
+    width: 32px;
+    height: 32px;
+  }
+  dialog {
+    padding: 16px;
+  }
+  .preview .controls {
+    gap: 3px;
+  }
+  .preview .controls input {
+    min-width: 0;
+  }
+  .profile {
+    max-width: 43%;
+  }
+}
+.preview-section {
+  scroll-margin-top: 10px;
 }

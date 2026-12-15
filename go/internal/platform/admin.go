@@ -212,7 +212,7 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) error {
 	if _, err := s.identify(r, false, true); err != nil {
 		return err
 	}
-	rows, err := s.db.Query(r.Context(), `SELECT id,username,role,enabled FROM users ORDER BY username`)
+	rows, err := s.db.Query(r.Context(), `SELECT id,username,role,enabled,tenant_control FROM users ORDER BY username`)
 	if err != nil {
 		return err
 	}
@@ -220,7 +220,7 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) error {
 	result := []user{}
 	for rows.Next() {
 		var u user
-		if err := rows.Scan(&u.ID, &u.Username, &u.Role, &u.Enabled); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.Role, &u.Enabled, &u.TenantControl); err != nil {
 			return err
 		}
 		result = append(result, u)
@@ -274,6 +274,48 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	writeJSON(w, 201, map[string]string{"id": key, "username": body.Username, "role": body.Role})
+	return nil
+}
+
+func (s *Server) setTenantControl(w http.ResponseWriter, r *http.Request) error {
+	var body struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := readJSON(w, r, 4096, &body); err != nil {
+		return err
+	}
+	if body.Enabled == nil {
+		return fail(422, "缺少操控权限状态")
+	}
+	ctx, key, enabled := r.Context(), r.PathValue("user"), *body.Enabled
+	if err := s.adminWrite(r, func(tx pgx.Tx, actor user) error {
+		result, err := tx.Exec(ctx, `UPDATE users SET tenant_control=$2 WHERE id=$1 AND role='tenant' AND (enabled OR NOT $2)`, key, enabled)
+		if err != nil {
+			return err
+		}
+		if result.RowsAffected() != 1 {
+			return fail(409, "请选择有效租户，停用账号不能开启操控")
+		}
+		action := "tenant.control_disabled"
+		if enabled {
+			action = "tenant.control_enabled"
+		}
+		return audit(ctx, tx, actor, action, key)
+	}, func() {
+		if !enabled {
+			// Invalidate pending inputs across all sessions without interrupting playback.
+			for id, v := range s.run.previews {
+				if v.user == key {
+					s.revokeClipboard(id, v.instance)
+					v.inputEpoch++
+					s.run.previews[id] = v
+				}
+			}
+		}
+	}); err != nil {
+		return err
+	}
+	w.WriteHeader(204)
 	return nil
 }
 

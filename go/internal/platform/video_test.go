@@ -3,10 +3,13 @@ package platform
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,9 +88,12 @@ func TestVideoWebSocketRelayAndRevocation(t *testing.T) {
 	account := decode[map[string]string](t, admin.request(t, "POST", "/api/v1/admin/users",
 		map[string]string{"username": "viewer", "password": password, "role": "viewer"}, nil, 201))
 	viewer.login(t, "viewer", password)
+	admin.request(t, "PUT", "/api/v1/admin/users/"+account["id"]+"/control", map[string]bool{"enabled": true}, nil, 409)
 	report := report{RunID: id(), Version: "test", Video: true, Input: true, Instances: []reportedInstance{
 		{Local: "vm", Name: "pilot", Index: "3", State: "ready"},
 	}}
+	report.Ops.Shortcuts = true
+	report.Ops.Clipboard = true
 	sync := func() []assignment {
 		body := agent.request(t, "POST", "/agent/v1/sync", report, nil, 200)
 		return decode[struct{ Tasks []assignment }](t, body).Tasks
@@ -96,6 +102,9 @@ func TestVideoWebSocketRelayAndRevocation(t *testing.T) {
 		t.Fatal("video assigned with no viewers")
 	}
 	devices := decode[struct{ Items []instance }](t, admin.request(t, "GET", "/api/v1/instances", nil, nil, 200))
+	if !devices.Items[0].Shortcuts || !devices.Items[0].Clipboard {
+		t.Fatal("missing shortcut capability")
+	}
 	device := devices.Items[0].ID
 	grant := "/api/v1/admin/users/" + account["id"] + "/grants/" + device
 	admin.request(t, "PUT", grant, nil, nil, 204)
@@ -161,9 +170,75 @@ func TestVideoWebSocketRelayAndRevocation(t *testing.T) {
 	if err != nil || typ != websocket.MessageText || decode[video.Input](t, command) != input {
 		t.Fatalf("unexpected control message: %v %v %v", typ, command, err)
 	}
+	for _, op := range []video.Input{{Kind: "long_press", Width: 64, Height: 64, X: 5, Y: 8}, {Kind: "recents"}, {Kind: "volume_up"}, {Kind: "volume_down"}, {Kind: "rotate"}} {
+		viewer.request(t, "POST", a+"/input", op, nil, 403)
+		admin.request(t, "POST", controlPath+"/input", op, nil, 204)
+		kind, raw, err := publisher.Read(ctx)
+		if err != nil || kind != websocket.MessageText || decode[video.Input](t, raw) != op {
+			t.Fatal(op, err)
+		}
+	}
+	admin.request(t, "POST", controlPath+"/input", video.Input{Kind: "long_press", Width: 64, Height: 64, X: 64}, nil, 422)
+	clipPath := controlPath + "/clipboard"
+	viewer.request(t, "POST", a+"/clipboard", map[string]string{"kind": "clipboard_get"}, nil, 403)
+	admin.request(t, "POST", clipPath, map[string]string{"kind": "clipboard_set", "text": strings.Repeat("x", video.ClipboardLimit+1)}, nil, 422)
+	const value = "多行文本\n📱"
+	for _, action := range []string{"clipboard_set", "clipboard_get"} {
+		req := map[string]string{"kind": action}
+		status := 200
+		if action == "clipboard_set" {
+			req["text"] = value
+			status = 204
+		}
+		done := make(chan error, 1)
+		go func() {
+			typ, raw, e := publisher.Read(ctx)
+			if e != nil {
+				done <- e
+				return
+			}
+			var input video.Input
+			if typ != websocket.MessageText || json.Unmarshal(raw, &input) != nil || !input.ClipboardRequest() || input.Kind != action || input.Text != req["text"] {
+				done <- fmt.Errorf("invalid clipboard request")
+				return
+			}
+			for _, key := range []string{id(), input.ClipboardID} {
+				result := video.ClipboardReply{ID: key}
+				if action == "clipboard_get" {
+					result.Text = value
+				}
+				if key != input.ClipboardID {
+					result.Error = "busy"
+				}
+				reply, _ := json.Marshal(result)
+				if err := publisher.Write(ctx, websocket.MessageText, reply); err != nil {
+					done <- err
+					return
+				}
+			}
+			done <- nil
+		}()
+		response := admin.request(t, "POST", clipPath, req, nil, status)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if status == 200 && decode[map[string]string](t, response)["text"] != value {
+			t.Fatal("clipboard response mismatch")
+		}
+	}
+	if err := publisher.Write(ctx, websocket.MessageBinary, packet); err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []*websocket.Conn{first, second} {
+		typ, raw, err := sub.Read(ctx)
+		if err != nil || typ != websocket.MessageBinary || !bytes.Equal(raw, packet) {
+			t.Fatal("unexpected data on shared video", err)
+		}
+	}
 	checkFault(false)
 	admin.request(t, "DELETE", controlPath, nil, nil, 204)
 	admin.request(t, "POST", controlPath+"/input", input, nil, 404)
+	admin.request(t, "POST", clipPath, map[string]string{"kind": "clipboard_get"}, nil, 404)
 	viewer.request(t, "DELETE", a, nil, nil, 204)
 	if result := sync(); len(result) != 1 || result[0].ID != assigned[0].ID {
 		t.Fatal("closing first viewer reset the shared stream")

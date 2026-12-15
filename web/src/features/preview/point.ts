@@ -12,3 +12,13 @@ export function point(
   if (!clamp && (x < 0 || y < 0 || x >= width || y >= height)) return null
   return { width, height, x: Math.min(width - 1, Math.max(0, x)), y: Math.min(height - 1, Math.max(0, y)) }
 }
+
+type Position = NonNullable<ReturnType<typeof point>>
+
+export function gestureInput(start: Position, end: Position | null, duration: number, shortcuts: boolean) {
+  if (!end || end.width !== start.width || end.height !== start.height) return null
+  const moved =
+    Math.hypot(end.x - start.x, end.y - start.y) >= Math.max(4, Math.min(start.width, start.height) * 0.025)
+  if (moved) return { kind: 'swipe', ...start, x2: end.x, y2: end.y }
+  return { kind: shortcuts && duration >= 550 ? 'long_press' : 'tap', ...start }
+}

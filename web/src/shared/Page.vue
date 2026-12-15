@@ -17,7 +17,10 @@ defineEmits(['refresh'])
       </button>
     </div>
   </div>
-  <p v-if="error" role="alert" class="error alert">{{ error }}，请刷新重试</p>
+  <p v-if="error" role="alert" class="error alert">
+    {{ error }}{{ ready ? '。当前显示上次加载的数据。' : '。' }}
+    <button class="link" :disabled="pending" @click="$emit('refresh')">重试</button>
+  </p>
   <slot v-if="ready" />
-  <p v-else-if="pending" class="empty">正在加载…</p>
+  <p v-else-if="pending" class="empty" role="status">正在加载…</p>
 </template>

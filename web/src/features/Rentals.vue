@@ -51,6 +51,14 @@ const rows = computed(
         (title(d) + ' ' + (d.tenant || '')).toLowerCase().includes(search.value.trim().toLowerCase()),
     ) ?? [],
 )
+const available = computed(
+  () => data.value?.pool.filter((d) => d.state === 'available' && d.ready && !d.reserved) ?? [],
+)
+const canIssue = computed(
+  () =>
+    !!data.value?.tenants.length &&
+    available.value.some((d) => device.value === 'auto' || d.id === device.value),
+)
 const checked = ref<string[]>([])
 const selection = computed(() => rows.value.filter((d) => checked.value.includes(d.id)))
 const batch = ref<Stock[]>()
@@ -70,6 +78,7 @@ function open(d?: Stock, selected = 'auto') {
   tenant.value = ''
 }
 function submit() {
+  if (!editing.value && !canIssue.value) return
   const d = editing.value,
     ends = new Date(deadline.value)
   if (!(ends.getTime() > Date.now())) {
@@ -84,7 +93,8 @@ function submit() {
     return
   void run(async () => {
     const ends_at = ends.toISOString()
-    if (d) await api('/admin/rentals/' + d.rental_id + '/ends-at', 'PUT', { ends_at })
+    if (d)
+      await api('/admin/rentals/' + d.rental_id + '/ends-at', 'PUT', { ends_at, expected_ends_at: d.ends_at })
     else await api('/admin/rentals', 'POST', { instance_id: device.value, tenant_id: tenant.value, ends_at })
     issuing.value = false
     await refresh()
@@ -149,16 +159,19 @@ function serviceSaved() {
         <small>共 {{ rows.length }} 台</small>
       </div>
       <div class="scroll">
-        <table>
+        <table class="records rentals">
           <thead>
             <tr>
               <th>
-                <input
-                  type="checkbox"
-                  aria-label="全选当前筛选结果"
-                  :checked="!!rows.length && selection.length === rows.length"
-                  @change="toggleAll"
-                />
+                <label class="select-all">
+                  <input
+                    type="checkbox"
+                    aria-label="全选当前筛选结果"
+                    :checked="!!rows.length && selection.length === rows.length"
+                    @change="toggleAll"
+                  />
+                  <span>全选筛选结果</span>
+                </label>
               </th>
               <th>实例 / 主机</th>
               <th>库存状态</th>
@@ -170,17 +183,17 @@ function serviceSaved() {
           </thead>
           <tbody>
             <tr v-for="d in rows" :key="d.id">
-              <td>
+              <td data-label="选择">
                 <input type="checkbox" v-model="checked" :value="d.id" :aria-label="'选择 ' + title(d)" />
               </td>
-              <td>
+              <td data-label="实例 / 主机">
                 <strong>#{{ d.vm_index }} {{ d.name }}</strong>
                 <small>{{ d.host_name }}</small>
                 <small v-if="d.maintenance_reason">
                   维护中 · {{ d.maintenance_reason }} · {{ d.maintenance_by }} {{ date(d.maintenance_at) }}
                 </small>
               </td>
-              <td>
+              <td data-label="库存状态">
                 <span
                   :class="[
                     'tag',
@@ -196,13 +209,15 @@ function serviceSaved() {
                   {{ d.reserved ? (d.rental_id ? '到期转模板' : '模板专用') : labels[d.state] }}
                 </span>
               </td>
-              <td>{{ fault(d, data.hosts.get(d.host_id)) || states[d.device_state] }}</td>
-              <td>{{ d.tenant || '—' }}</td>
-              <td>
+              <td data-label="设备状态">
+                {{ fault(d, data.hosts.get(d.host_id)) || states[d.device_state] }}
+              </td>
+              <td data-label="租户">{{ d.tenant || '—' }}</td>
+              <td data-label="到期时间">
                 {{ date(d.ends_at) }}
                 <small v-if="d.reminder_days" class="tag warn">{{ d.reminder_days * 24 }} 小时内到期</small>
               </td>
-              <td>
+              <td data-label="操作">
                 <fieldset class="actions" :disabled="busy" v-if="!d.reserved">
                   <button
                     v-if="d.state !== 'retired'"
@@ -269,15 +284,13 @@ function serviceSaved() {
     <form class="stack" @submit.prevent="submit">
       <p v-if="editing">{{ title(editing) }} · {{ editing.tenant }}</p>
       <template v-else>
+        <p v-if="!available.length" role="status" class="alert">暂无可分配实例，请先确认库存和设备状态。</p>
+        <p v-else-if="!data.tenants.length" role="status" class="alert">暂无可用租户，请先添加或启用账号。</p>
         <label>
           空闲实例
           <select v-model="device" required>
             <option value="auto">跨主机自动分配</option>
-            <option
-              v-for="d in data.pool.filter((d) => d.state === 'available' && d.ready && !d.reserved)"
-              :key="d.id"
-              :value="d.id"
-            >
+            <option v-for="d in available" :key="d.id" :value="d.id">
               {{ title(d) }}
             </option>
           </select>
@@ -294,7 +307,7 @@ function serviceSaved() {
         到期时间（本地时间）
         <input v-model="deadline" type="datetime-local" step="1" required />
       </label>
-      <button class="primary" :disabled="busy">确认保存</button>
+      <button class="primary" :disabled="busy || (!editing && !canIssue)">确认保存</button>
     </form>
   </Modal>
   <Provision v-if="rebuild" v-bind="rebuild" @close="rebuild = undefined" @done="rebuilt()" />

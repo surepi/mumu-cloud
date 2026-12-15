@@ -14,14 +14,6 @@ const powerQueueTTL = 30 * time.Second
 const powerExecutionTTL = 95 * time.Second
 
 func (s *Server) queuePower(w http.ResponseWriter, r *http.Request) error {
-	return s.queuePowerFor(w, r, false)
-}
-
-func (s *Server) queueTenantPower(w http.ResponseWriter, r *http.Request) error {
-	return s.queuePowerFor(w, r, true)
-}
-
-func (s *Server) queuePowerFor(w http.ResponseWriter, r *http.Request, tenant bool) error {
 	var body struct {
 		Action string `json:"action"`
 		Batch  *struct {
@@ -37,42 +29,24 @@ func (s *Server) queuePowerFor(w http.ResponseWriter, r *http.Request, tenant bo
 	default:
 		return fail(422, "实例电源操作无效")
 	}
-	if tenant && body.Action == "shutdown" {
-		return fail(422, "租户可以启动或重启租用中的实例")
-	}
 	device, task := r.PathValue("instance"), id()
 	ctx := r.Context()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	actor, err := s.identify(r, true, !tenant)
+	actor, err := s.identify(r, true, true)
 	if err != nil {
 		return err
 	}
-	if tenant && actor.Role != "tenant" {
-		return fail(403, "需要租户账号")
-	}
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		var run, binding, rentalID *string
-		source := "admin"
-		if tenant {
-			source = "tenant"
-			err := tx.QueryRow(ctx, `SELECT id FROM rentals WHERE instance_id=$1 AND tenant_id=$2
-				AND status='active' AND ends_at>clock_timestamp()`, device, actor.ID).Scan(&rentalID)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return fail(404, "实例不可用")
-			}
-			if err != nil {
-				return err
-			}
-		}
+		var run, binding *string
 		var available bool
 		var hostID string
 		err := tx.QueryRow(ctx, `
 			SELECT h.id,h.run_id,i.binding_identity,COALESCE(h.power_control AND h.discovery_ok AND h.token_hash IS NOT NULL
-				AND h.last_seen>$2 AND i.state<>'missing' AND (NOT $3 OR (h.tenant_power AND i.binding_identity IS NOT NULL))
+				AND h.last_seen>$2 AND i.state<>'missing'
 				AND NOT EXISTS(SELECT 1 FROM host_jobs j WHERE j.replacing_id=i.id AND j.status IN ('queued','running')), false)
 			FROM instances i JOIN hosts h ON h.id=i.host_id WHERE i.id=$1 FOR UPDATE OF h`,
-			device, time.Now().Add(-hostTTL), tenant).Scan(&hostID, &run, &binding, &available)
+			device, time.Now().Add(-hostTTL)).Scan(&hostID, &run, &binding, &available)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fail(404, "实例不可用")
 		}
@@ -88,7 +62,7 @@ func (s *Server) queuePowerFor(w http.ResponseWriter, r *http.Request, tenant bo
 		var batchRental *string
 		if body.Batch != nil {
 			batchRental = &body.Batch.Rental
-			if tenant || binding == nil || *binding != body.Batch.Binding {
+			if binding == nil || *binding != body.Batch.Binding {
 				return fail(409, "实例绑定已改变")
 			}
 			var eligible bool
@@ -108,8 +82,8 @@ func (s *Server) queuePowerFor(w http.ResponseWriter, r *http.Request, tenant bo
 		}
 		inserted, err := tx.Exec(ctx, `
 			INSERT INTO instance_power_tasks(id,instance_id,run_id,action,status,source,rental_id,binding_identity,batch_rental)
-			VALUES($1,$2,$3,$4,'queued',$5,$6,$7,$8) ON CONFLICT DO NOTHING`,
-			task, device, *run, body.Action, source, rentalID, binding, batchRental)
+			VALUES($1,$2,$3,$4,'queued','admin',NULL,$5,$6) ON CONFLICT DO NOTHING`,
+			task, device, *run, body.Action, binding, batchRental)
 		if err != nil {
 			return err
 		}
@@ -175,8 +149,6 @@ func (s *Server) claimPower(w http.ResponseWriter, r *http.Request) error {
   AND (h.template_identity IS NULL OR i.vm_index<>'0')
   AND ((t.action='launch' AND i.state='stopped') OR (t.action<>'launch' AND i.state IN ('ready','unknown')))))
 			AND ((t.source='admin' AND t.run_id=$2 AND t.requested_at>$3)
-			  OR (t.source='tenant' AND t.run_id=$2 AND t.requested_at>$3 AND h.tenant_power
-			    AND r.status='active' AND r.ends_at>clock_timestamp())
 			  OR (t.source='expiry' AND h.auto_shutdown AND r.status='expired'
 			    AND EXISTS(SELECT 1 FROM rental_pool p WHERE p.instance_id=i.id AND p.state='cleaning')
 			    AND NOT EXISTS(SELECT 1 FROM rentals n WHERE n.instance_id=i.id AND (n.starts_at,n.id)>(r.starts_at,r.id))))
@@ -263,14 +235,14 @@ func (s *Server) expirePowerTasks(ctx context.Context) error {
 		WITH expired AS (
 			UPDATE instance_power_tasks t
 			SET status=CASE WHEN t.status='queued' THEN 'failed' ELSE 'uncertain' END,
-			    detail=CASE WHEN t.status='queued' THEN 'Agent 未领取任务' ELSE '未收到执行结果，请核对实例状态' END,
+			    detail=CASE WHEN t.source='tenant' AND t.status='queued' THEN '租户仅可观看' WHEN t.status='queued' THEN 'Agent 未领取任务' ELSE '未收到执行结果，请核对实例状态' END,
 			    finished_at=$1
 			FROM instances i JOIN hosts h ON h.id=i.host_id
 			WHERE i.id=t.instance_id AND (
 				(t.status='queued' AND (
 				   (t.source<>'expiry' AND (t.requested_at<=$2 OR h.run_id IS DISTINCT FROM t.run_id OR h.token_hash IS NULL))
 				   OR (i.binding_identity IS NOT NULL AND t.binding_identity IS NOT NULL AND t.binding_identity<>i.binding_identity)
-				   OR (t.source='tenant' AND NOT EXISTS (SELECT 1 FROM rentals r WHERE r.id=t.rental_id AND r.status='active' AND r.ends_at>clock_timestamp()))
+				   OR t.source='tenant'
 				   OR (t.source='expiry' AND NOT EXISTS (SELECT 1 FROM rental_pool p WHERE p.instance_id=i.id AND p.state='cleaning'))
 				))
 				OR (t.status='running' AND t.claimed_at<=$3))

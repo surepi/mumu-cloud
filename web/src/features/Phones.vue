@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ref, watch, computed } from 'vue'
+import { ref, watch, computed, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
 import { Smartphone, Play, Power, RotateCw, X, Monitor } from 'lucide-vue-next'
-import { api, useData, useAuth, useAction } from '../api'
+import { api, HttpError, useData, useAuth, useAction } from '../api'
 import type { Listing, Rental, Device } from '../api/types'
 import { states, jobs, active, date } from '../shared/format'
 import Page from '../shared/Page.vue'
@@ -15,6 +15,7 @@ const page = ref(1),
   state = ref(''),
   size = 24
 const watching = ref<Device[]>([])
+const previews = ref<HTMLElement>()
 const { busy, run } = useAction()
 const { data, error, pending, refresh } = useData(async (signal) => {
   const params = new URLSearchParams({
@@ -27,7 +28,21 @@ const { data, error, pending, refresh } = useData(async (signal) => {
     api<Listing>('/instances?' + params, 'GET', undefined, signal),
     tenant ? api<Rental[]>('/rentals', 'GET', undefined, signal) : Promise.resolve([]),
   ])
-  return { ...listing, rentals }
+  // An open preview may belong to a filtered-out row or another page.
+  const visible = new Map(listing.items.map((d) => [d.id, d]))
+  const hidden = tenant
+    ? watching.value.filter((d) => !visible.has(d.id) && rentals.some((r) => r.instance_id === d.id))
+    : []
+  await Promise.all(
+    hidden.map(async (d) => {
+      try {
+        visible.set(d.id, await api<Device>('/instances/' + d.id, 'GET', undefined, signal))
+      } catch (e) {
+        if (!(e instanceof HttpError && e.status === 404)) throw e
+      }
+    }),
+  )
+  return { ...listing, rentals, visible, hidden: new Set(hidden.map((d) => d.id)) }
 })
 const reminders = computed(() => data.value?.rentals.filter((r) => r.reminder_days) ?? [])
 const leases = computed(() => new Map(data.value?.rentals.map((r) => [r.instance_id, r])))
@@ -40,8 +55,10 @@ watch(data, (value) => {
   if (!value) return
   page.value = Math.min(page.value, Math.max(1, Math.ceil(value.total / size)))
   watching.value = watching.value
-    .filter((d) => !tenant || leases.value.has(d.id))
-    .map((d) => value.items.find((x) => x.id === d.id) ?? d)
+    .filter(
+      (d) => !tenant || (leases.value.has(d.id) && (!value.hidden.has(d.id) || value.visible.has(d.id))),
+    )
+    .map((d) => value.visible.get(d.id) ?? d)
 })
 function close(id: string) {
   watching.value = watching.value.filter((x) => x.id !== id)
@@ -49,12 +66,13 @@ function close(id: string) {
 function toggle(d: Device) {
   if (watching.value.some((x) => x.id === d.id)) return close(d.id)
   watching.value.unshift(d)
-  window.scrollTo({ top: 0, behavior: 'smooth' })
+  void nextTick(() => previews.value?.scrollIntoView({ block: 'start' }))
 }
 function power(d: Device, action: string) {
+  if (role !== 'admin' || !d.power_control) return
   if (!confirm('确认' + jobs[action] + ' ' + d.host_name + ' / #' + d.vm_index + ' ' + d.name + '？')) return
   void run(async () => {
-    await api((tenant ? '' : '/admin') + '/instances/' + d.id + '/power', 'POST', { action })
+    await api('/admin/instances/' + d.id + '/power', 'POST', { action })
     await refresh()
   }, '已提交电源任务')
 }
@@ -75,7 +93,7 @@ function giveBack(d: Device) {
     :pending="pending"
     :ready="!!data"
     :subtitle="
-      tenant ? '查看租期、打开实时画面或管理你的云手机。' : '按主机和运行状态筛选实例，支持同时预览。'
+      tenant ? '查看租期和实时画面，操控权限由管理员开通。' : '按主机和运行状态筛选实例，支持同时预览。'
     "
     @refresh="refresh"
   >
@@ -92,7 +110,7 @@ function giveBack(d: Device) {
           <RouterLink v-else :to="{ path: '/orders', query: { renew: r.id } }">续费月卡</RouterLink>
         </div>
       </div>
-      <section v-if="watching.length">
+      <section v-if="watching.length" ref="previews" class="preview-section">
         <div class="row">
           <h2>正在预览 · {{ watching.length }}</h2>
           <button @click="watching = []">
@@ -162,15 +180,19 @@ function giveBack(d: Device) {
           <div class="actions">
             <button class="primary" @click="toggle(d)">
               <Play />
-              {{ watching.some((x) => x.id === d.id) ? '关闭预览' : tenant ? '进入云手机' : '实时预览' }}
-            </button>
-            <template v-if="d.power_control">
-              <button
-                v-for="a in d.state === 'stopped'
-                  ? ['launch']
+              {{
+                watching.some((x) => x.id === d.id)
+                  ? '关闭预览'
                   : tenant
-                    ? ['restart']
-                    : ['restart', 'shutdown']"
+                    ? d.input_control
+                      ? '操控云手机'
+                      : '观看云手机'
+                    : '实时预览'
+              }}
+            </button>
+            <template v-if="role === 'admin' && d.power_control">
+              <button
+                v-for="a in d.state === 'stopped' ? ['launch'] : ['restart', 'shutdown']"
                 :key="a"
                 :title="jobs[a]"
                 :aria-label="jobs[a]"

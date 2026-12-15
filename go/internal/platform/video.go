@@ -11,6 +11,9 @@ import (
 )
 
 type videoRelay struct {
+	clipboard   bool
+	pending     *clipboardCall
+	shortcuts   bool
 	publishing  bool
 	config      []byte
 	replay      [][]byte
@@ -21,6 +24,12 @@ type videoRelay struct {
 
 func (r *videoRelay) remove(key string) {
 	if sub := r.subscribers[key]; sub != nil {
+		if call := r.pending; call != nil && call.sub == sub {
+			select {
+			case call.reply <- video.ClipboardReply{Error: "closed"}:
+			default:
+			}
+		}
 		delete(r.subscribers, key)
 		close(sub)
 	}
@@ -117,6 +126,10 @@ func (s *Server) uploadVideo(w http.ResponseWriter, r *http.Request) error {
 	recoveryChecked := false
 	for {
 		kind, packet, err := conn.Read(ctx)
+		if err == nil && kind == websocket.MessageText && capture.video.clipboard {
+			s.receiveClipboard(capture, packet)
+			continue
+		}
 		if err != nil || kind != websocket.MessageBinary || !video.Valid(packet) {
 			return nil
 		}

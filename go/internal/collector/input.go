@@ -38,7 +38,10 @@ func scrcpyText(text string) []byte {
 	return data
 }
 
-func writeScrcpyInputs(ctx context.Context, conn net.Conn, queue <-chan video.Input) {
+var androidKeys = map[string]uint32{"back": 4, "home": 3, "recents": 187, "volume_up": 24, "volume_down": 25}
+
+func writeScrcpyInputs(ctx context.Context, conn net.Conn, queue <-chan video.Input, reply func(video.ClipboardReply)) {
+	var clipboard clipboardControl
 	defer conn.Close()
 	write := func(data []byte) bool {
 		_ = conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
@@ -53,13 +56,36 @@ func writeScrcpyInputs(ctx context.Context, conn net.Conn, queue <-chan video.In
 			if !open || ctx.Err() != nil {
 				return
 			}
-			switch event.Kind {
-			case "back", "home":
-				var key uint32 = 4
-				if event.Kind == "home" {
-					key = 3
+			if event.ClipboardRequest() && reply != nil {
+				result := clipboard.exchange(conn, event)
+				if ctx.Err() == nil {
+					reply(result)
 				}
+				continue
+			}
+			if key, ok := androidKeys[event.Kind]; ok {
 				if !write(scrcpyKey(0, key)) || !write(scrcpyKey(1, key)) {
+					return
+				}
+				continue
+			}
+			switch event.Kind {
+			case "rotate":
+				// scrcpy 3.3.4 TYPE_ROTATE_DEVICE has no payload.
+				if !write([]byte{11}) {
+					return
+				}
+			case "long_press":
+				if !write(scrcpyTouch(0, event, event.X, event.Y)) {
+					return
+				}
+				select {
+				case <-ctx.Done():
+					_ = write(scrcpyTouch(1, event, event.X, event.Y))
+					return
+				case <-time.After(750 * time.Millisecond):
+				}
+				if !write(scrcpyTouch(1, event, event.X, event.Y)) {
 					return
 				}
 			case "text":

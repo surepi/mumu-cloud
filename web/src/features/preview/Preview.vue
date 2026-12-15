@@ -1,11 +1,27 @@
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount } from 'vue'
-import { Maximize, Minimize, X, House, CornerDownLeft, Send } from 'lucide-vue-next'
-import { api, request, HttpError, useAction, notify } from '../../api'
+import { computed, ref, onMounted, onBeforeUnmount } from 'vue'
+import {
+  Maximize,
+  Minimize,
+  X,
+  House,
+  CornerDownLeft,
+  Send,
+  Camera,
+  PanelsTopLeft,
+  Volume1,
+  Volume2,
+  RotateCw,
+} from 'lucide-vue-next'
+import { useAuth, api, request, HttpError, useAction, notify } from '../../api'
 import type { Device } from '../../api/types'
 import { openLivePreview } from './video'
-import { point } from './point'
+import ClipboardActions from './ClipboardActions.vue'
+import { point, gestureInput } from './point'
 const props = defineProps<{ device: Device }>()
+const auth = useAuth()
+const admin = computed(() => auth.user?.role === 'admin')
+const canControl = computed(() => (admin.value || auth.user?.role === 'tenant') && props.device.input_control)
 const emit = defineEmits(['close'])
 const canvas = ref<HTMLCanvasElement>(),
   panel = ref<HTMLElement>(),
@@ -24,7 +40,7 @@ let epoch = 0,
   delay = 1000,
   closed = false
 let stop: (() => void) | undefined
-let gesture: { id: number; at: NonNullable<ReturnType<typeof point>> } | undefined
+let gesture: { id: number; started: number; at: NonNullable<ReturnType<typeof point>> } | undefined
 function clearFrame() {
   clearTimeout(expiry)
   if (image.value) URL.revokeObjectURL(image.value)
@@ -161,18 +177,18 @@ onBeforeUnmount(() => {
   window.removeEventListener('pageshow', visible)
 })
 function send(body: { kind: string; text?: string }) {
-  if (!live.value || !props.device.input_control || !lease || document.hidden) return
+  if (!live.value || !canControl.value || !lease || document.hidden) return
   void run(async () => {
     await api('/previews/' + lease + '/input', 'POST', body)
     if (body.kind === 'text') text.value = ''
   })
 }
 function down(e: PointerEvent) {
-  if (!e.isPrimary || e.button !== 0 || !props.device.input_control) return
+  if (!e.isPrimary || e.button !== 0 || !canControl.value) return
   const c = canvas.value!,
     at = point(c.getBoundingClientRect(), c.width, c.height, e)
   if (at) {
-    gesture = { id: e.pointerId, at }
+    gesture = { id: e.pointerId, at, started: e.timeStamp }
     c.setPointerCapture(e.pointerId)
   }
 }
@@ -180,14 +196,31 @@ function up(e: PointerEvent) {
   if (gesture?.id !== e.pointerId) return
   const c = canvas.value!,
     start = gesture.at,
+    duration = e.timeStamp - gesture.started,
     end = point(c.getBoundingClientRect(), c.width, c.height, e, true)
   gesture = undefined
-  if (!end || end.width !== start.width || end.height !== start.height) return
-  const moved =
-    Math.hypot(end.x - start.x, end.y - start.y) >= Math.max(4, Math.min(start.width, start.height) * 0.025)
-  const input = moved ? { kind: 'swipe', ...start, x2: end.x, y2: end.y } : { kind: 'tap', ...start }
-  send(input)
+  const input = gestureInput(start, end, duration, !!props.device.shortcuts)
+  if (input) send(input)
 }
+function screenshot() {
+  if (!admin.value || !live.value || !canvas.value || !lease || document.hidden) return
+  const version = epoch
+  canvas.value.toBlob((blob) => {
+    if (!admin.value || version !== epoch || !live.value || document.hidden) return
+    if (!blob) return notify('截图失败，请重试', true)
+    const link = document.createElement('a')
+    link.href = URL.createObjectURL(blob)
+    link.download = 'MuMu-' + props.device.vm_index + '-' + Date.now() + '.png'
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 30000)
+  }, 'image/png')
+}
+const shortcuts = [
+  { kind: 'recents', label: '最近任务', icon: PanelsTopLeft },
+  { kind: 'volume_down', label: '降低音量', icon: Volume1 },
+  { kind: 'volume_up', label: '提高音量', icon: Volume2 },
+  { kind: 'rotate', label: '旋转设备屏幕', icon: RotateCw },
+]
 </script>
 <template>
   <article class="preview" ref="panel" :class="{ full }">
@@ -205,7 +238,10 @@ function up(e: PointerEvent) {
       <canvas
         ref="canvas"
         v-show="live"
-        :class="{ control: device.input_control }"
+        :class="{ control: canControl }"
+        :title="canControl && device.shortcuts ? '按住约半秒后松开可长按' : undefined"
+        @contextmenu="canControl && $event.preventDefault()"
+        @lostpointercapture="gesture = undefined"
         @pointerdown="down"
         @pointerup="up"
         @pointercancel="gesture = undefined"
@@ -213,13 +249,42 @@ function up(e: PointerEvent) {
       <img v-if="image" :src="image" alt="实例画面" />
       <span v-if="!live && !image">{{ status }}</span>
     </div>
+    <div v-if="live && (admin || canControl)" class="controls quick" role="group" aria-label="快捷操作">
+      <template v-if="canControl">
+        <button type="button" aria-label="返回" title="返回" @click="send({ kind: 'back' })">
+          <CornerDownLeft />
+        </button>
+        <button type="button" aria-label="主页" title="主页" @click="send({ kind: 'home' })">
+          <House />
+        </button>
+        <template v-if="device.shortcuts">
+          <button
+            v-for="item in shortcuts"
+            :key="item.kind"
+            type="button"
+            :aria-label="item.label"
+            :title="item.label"
+            @click="send({ kind: item.kind })"
+          >
+            <component :is="item.icon" />
+          </button>
+        </template>
+      </template>
+      <button v-if="admin" type="button" aria-label="保存截图" title="保存截图到本机" @click="screenshot">
+        <Camera />
+      </button>
+    </div>
+    <ClipboardActions
+      v-if="live && canControl && device.clipboard"
+      :key="lease"
+      :preview="lease"
+      :index="device.vm_index"
+    />
     <form
-      v-if="live && device.input_control"
+      v-if="live && canControl"
       class="controls"
       @submit.prevent="text.trim() && send({ kind: 'text', text })"
     >
-      <button type="button" aria-label="返回" @click="send({ kind: 'back' })"><CornerDownLeft /></button>
-      <button type="button" aria-label="主页" @click="send({ kind: 'home' })"><House /></button>
       <input v-model="text" placeholder="输入文字" maxlength="60" autocomplete="off" />
       <button aria-label="发送" :disabled="busy">
         <Send />

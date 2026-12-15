@@ -160,7 +160,7 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
  ELSE update_error END,
  update_request=CASE WHEN update_request=$12 OR update_requested_at<clock_timestamp()-interval '1 minute' THEN '' ELSE update_request END,
 			tenant_power=$6,auto_shutdown=$7,input_control=$8,agent_info=$9::jsonb WHERE id=$10 RETURNING update_request,desired_settings`,
-			now, body.Instances != nil, body.Version, body.RunID, body.Power, body.Power && body.TenantPower, body.Power && body.AutoShutdown,
+			now, body.Instances != nil, body.Version, body.RunID, body.Power, false, body.Power && body.AutoShutdown,
 			body.Video && body.Input, info, host.ID, body.ManualUpdate, body.CheckFailed).Scan(&check, &desired); err != nil {
 			return err
 		}
@@ -263,7 +263,7 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 	}
 	for _, item := range old {
 		capture := s.run.captures[item.key]
-		inputChanged := capture != nil && capture.video != nil && (capture.video.inputs != nil) != body.Input
+		inputChanged := capture != nil && capture.video != nil && ((capture.video.inputs != nil) != body.Input || capture.video.shortcuts != (body.Input && body.Ops.Shortcuts) || capture.video.clipboard != (body.Input && body.Ops.Clipboard))
 		if reset || modeChanged || inputChanged || !ready[item.local] {
 			delete(s.run.captures, item.key)
 		}
@@ -278,6 +278,8 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) error {
 			if body.Video && capture.video == nil {
 				capture.video = &videoRelay{subscribers: make(map[string]chan []byte)}
 				if body.Input {
+					capture.video.shortcuts = body.Ops.Shortcuts
+					capture.video.clipboard = body.Ops.Clipboard
 					capture.video.inputs = make(chan previewInput, 8)
 				}
 			}

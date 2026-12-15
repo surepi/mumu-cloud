@@ -28,7 +28,7 @@ import (
 )
 
 const interval = 5 * time.Second
-const Version = "go-0.8.0"
+const Version = "go-0.8.1"
 
 var credential = regexp.MustCompile(`^[A-Za-z0-9_-]{32,100}$`)
 var ErrRevoked = errors.New("主机凭据已撤销或无效")
@@ -44,7 +44,7 @@ type videoSource interface {
 }
 
 type interactiveVideoSource interface {
-	StreamInteractive(context.Context, Device, func([]byte) error, <-chan video.Input) error
+	StreamInteractive(context.Context, Device, func([]byte) error, <-chan video.Input, func(video.ClipboardReply)) error
 }
 
 type activeCapture struct {
@@ -271,6 +271,8 @@ func (r *Runner) sync(ctx context.Context) error {
 		if name, err := os.Hostname(); err == nil {
 			hostInfo.DeviceName = hostops.DeviceName(name)
 		}
+		hostInfo.Clipboard = r.interactive != nil
+		hostInfo.Shortcuts = r.interactive != nil
 		hostInfo.Settings = r.ops.settings.Load()
 		hostInfo.Rejected = r.ops.rejected
 		events = r.ops.snapshot()
@@ -455,7 +457,18 @@ func (r *Runner) stream(ctx context.Context, device Device, taskID string) error
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 	inputs := make(chan video.Input, 1)
-	conn.SetReadLimit(4096)
+	conn.SetReadLimit(video.ClipboardEnvelope)
+	reply := func(result video.ClipboardReply) {
+		if ctx.Err() != nil {
+			return
+		}
+		raw, _ := json.Marshal(result)
+		write, done := context.WithTimeout(ctx, 2*time.Second)
+		defer done()
+		if err := conn.Write(write, websocket.MessageText, raw); err != nil {
+			stop(err)
+		}
+	}
 	go func() {
 		for {
 			kind, raw, err := conn.Read(ctx)
@@ -468,10 +481,13 @@ func (r *Runner) stream(ctx context.Context, device Device, taskID string) error
 				return
 			}
 			var event video.Input
-			if kind == websocket.MessageText && json.Unmarshal(raw, &event) == nil && event.Valid() {
+			if kind == websocket.MessageText && json.Unmarshal(raw, &event) == nil && (event.Valid() || event.ClipboardRequest()) {
 				select {
 				case inputs <- event:
 				default:
+					if event.ClipboardRequest() {
+						reply(video.ClipboardReply{ID: event.ClipboardID, Error: "busy"})
+					}
 				}
 			}
 		}
@@ -479,7 +495,7 @@ func (r *Runner) stream(ctx context.Context, device Device, taskID string) error
 	if r.interactive == nil {
 		err = r.video.StreamVideo(ctx, device, send)
 	} else {
-		err = r.interactive.StreamInteractive(ctx, device, send, inputs)
+		err = r.interactive.StreamInteractive(ctx, device, send, inputs, reply)
 	}
 	// Closing the scrcpy socket on cancellation may return net.ErrClosed.
 	// Only an explicit normal close from the center ends the assignment.

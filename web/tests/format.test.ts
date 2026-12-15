@@ -1,6 +1,6 @@
 import { test, expect } from 'vitest'
 import { money, stats, templates, fault } from '../src/shared/format'
-import { point } from '../src/features/preview/point'
+import { point, gestureInput } from '../src/features/preview/point'
 import { annexBCodec } from '../src/features/preview/video'
 import type { Stock, Host } from '../src/api/types'
 const h = { id: 'a', online: true, discovery_ok: true, ops: { templates: ['clone-0-123', 'base'] } } as Host
@@ -29,4 +29,15 @@ test('portrait letterbox and clamped swipe', () => {
 test('codec and cents', () => {
   expect(annexBCodec(new Uint8Array([0, 0, 0, 1, 103, 66, 0, 31]))).toBe('avc1.42001f')
   expect(money(1990)).toBe('¥19.90')
+})
+test('long press, swipe and rotation respect the current video dimensions', () => {
+  const box = { width: 400, height: 400, left: 20, top: 30 }
+  const start = point(box, 200, 100, { clientX: 320, clientY: 230 })!
+  expect(start).toEqual({ width: 200, height: 100, x: 150, y: 50 })
+  expect(point(box, 200, 100, { clientX: 320, clientY: 80 })).toBeNull()
+  expect(gestureInput(start, start, 549, true)?.kind).toBe('tap')
+  expect(gestureInput(start, start, 550, true)?.kind).toBe('long_press')
+  expect(gestureInput(start, start, 800, false)?.kind).toBe('tap')
+  expect(gestureInput(start, { ...start, x: 100 }, 800, true)?.kind).toBe('swipe')
+  expect(gestureInput(start, { ...start, width: 100, height: 200 }, 800, true)).toBeNull()
 })

@@ -1,6 +1,8 @@
 package hostops
 
 type Info struct {
+	Clipboard    bool      `json:"clipboard,omitempty"`
+	Shortcuts    bool      `json:"shortcuts,omitempty"`
 	DeviceName   string    `json:"device_name,omitempty"`
 	Settings     *Settings `json:"settings,omitempty"`
 	Rejected     int64     `json:"rejected,omitempty"`

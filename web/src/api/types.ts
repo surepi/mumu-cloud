@@ -5,6 +5,7 @@ export interface Session {
   role: Role
 }
 export interface User {
+  tenant_control?: boolean
   username: string
   enabled: boolean
   role: Role
@@ -28,6 +29,8 @@ export interface Device extends Named {
   capture_state: string
   power_control?: boolean
   input_control?: boolean
+  shortcuts?: boolean
+  clipboard?: boolean
   power_status?: string
   power_action?: string
   power_detail?: string
