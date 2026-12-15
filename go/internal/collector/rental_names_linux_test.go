@@ -48,9 +48,9 @@ esac
 	start := "【01-13 10:00到期 view3】"
 	newEnd := "【01-14 12:00到期 view3】"
 	expired := "【01-14 12:00已到期 view3】"
-	for _, prefix := range []string{start, start, newEnd, expired, ""} {
-		if err := agent.updateRentalName(ctx, binding.ID, prefix); err != nil {
-			t.Fatal(err)
+	for i, prefix := range []string{start, start, newEnd, expired, ""} {
+		if changed, err := agent.updateRentalName(ctx, binding.ID, prefix); err != nil || changed != (i != 1) {
+			t.Fatalf("step %d changed=%v err=%v", i, changed, err)
 		}
 		want := base
 		if prefix != "" {
@@ -63,7 +63,7 @@ esac
 	}
 	binding.CreatedTimestamp = "1001"
 	agent.bindings[binding.ID] = binding
-	if err := agent.updateRentalName(ctx, binding.ID, start); err == nil {
+	if _, err := agent.updateRentalName(ctx, binding.ID, start); err == nil {
 		t.Fatal("identity change should reject rename")
 	}
 	calls, err := os.ReadFile(filepath.Join(dir, "calls"))
@@ -77,20 +77,20 @@ esac
 
 type fakeRenamer struct{}
 
-func (fakeRenamer) updateRentalName(_ context.Context, localID, prefix string) error {
+func (fakeRenamer) updateRentalName(_ context.Context, localID, prefix string) (bool, error) {
 	if localID == "fail" {
-		return os.ErrPermission
+		return false, os.ErrPermission
 	}
-	return nil
+	return localID != "stale", nil
 }
 func TestRenameFeedback(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	r := &Runner{ops: newOperations(1), mumuNames: fakeRenamer{}, nameUpdates: make(chan rentalNameBatch, 1)}
-	found := []Device{{ID: "ok", Index: "0", localTitle: "MuMu安卓设备"}, {ID: "fail", Index: "1", localTitle: "MuMu安卓设备-1"}, {ID: "same", Index: "2", localTitle: "【待清理】#2"}}
-	labels := []rentalname.Label{{LocalID: "ok", State: "template"}, {LocalID: "fail", State: "cleaning"}, {LocalID: "same", State: "cleaning"}}
+	found := []Device{{ID: "stale", Index: "3", localTitle: "MuMu安卓设备-3"}, {ID: "ok", Index: "0", localTitle: "MuMu安卓设备"}, {ID: "fail", Index: "1", localTitle: "MuMu安卓设备-1"}, {ID: "same", Index: "2", localTitle: "【待清理】#2"}}
+	labels := []rentalname.Label{{LocalID: "stale", State: "available"}, {LocalID: "ok", State: "template"}, {LocalID: "fail", State: "cleaning"}, {LocalID: "same", State: "cleaning"}}
 	r.queueRentalNames(found, labels, true, time.Now().Add(5*time.Second))
-	if len((<-r.nameUpdates).changes) != 2 {
+	if len((<-r.nameUpdates).changes) != 3 {
 		t.Fatal("unchanged instance queued")
 	}
 	go r.runRentalNames(ctx)

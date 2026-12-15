@@ -29,7 +29,6 @@ const icons: Record<string, typeof Server> = {
   hosts: Server,
   instances: Smartphone,
   phones: Smartphone,
-  watch: Smartphone,
   orders: ReceiptText,
   rentals: Layers,
   billing: ReceiptText,
@@ -37,7 +36,7 @@ const icons: Record<string, typeof Server> = {
   audit: ScrollText,
 }
 const links = computed(() => router.options.routes.filter((r) => r.meta?.role === auth.user?.role))
-const roles = { admin: '管理员', tenant: '租户', viewer: '观看者' }
+const roles = { admin: '管理员', tenant: '租户' }
 watch(
   () => auth.user,
   (u, old) => {

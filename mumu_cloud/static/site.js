@@ -8,10 +8,7 @@ const previews = new Map();
 let user = null;
 let tab = "devices";
 let page = 1;
-let grantPage = 1;
-let selectedViewer = null;
 let deviceVersion = 0;
-let grantVersion = 0;
 let deviceSignature = "";
 let rentalSignature = "";
 let poolSignature = "";
@@ -119,7 +116,6 @@ function showSession(next) {
     byId(id).replaceChildren();
   }
   byId("planForm").reset();
-  selectedViewer = null;
   page = 1;
   if (!user && byId("tokenDialog").open) byId("tokenDialog").close();
   if (!user && byId("editDeadlineDialog").open) byId("editDeadlineDialog").close();
@@ -130,7 +126,6 @@ function showSession(next) {
   byId("myRentals").hidden = user?.role !== "tenant";
   byId("accountName").textContent = user?.username || "";
   byId("filters").reset();
-  byId("grantTable").replaceChildren();
   byId("hosts").replaceChildren();
   byId("users").replaceChildren();
   byId("deviceTable").replaceChildren();
@@ -161,7 +156,6 @@ function switchTab(next) {
     if (active) byId(id).setAttribute("aria-current", "page");
     else byId(id).removeAttribute("aria-current");
   }
-  byId("grantsPanel").hidden = !selectedViewer;
   if (!user) return;
   if (devices) loadDevices().catch(handleError);
   else {
@@ -440,30 +434,22 @@ function showLiveVideo(item, path, lease) {
 
 async function loadAdmin() {
   const currentUser = user;
-  const [_, viewers] = await Promise.all([
+  const [_, accounts] = await Promise.all([
     loadHosts(),
     request("/admin/users").then((result) => result.json()),
   ]);
   if (currentUser !== user || tab !== "admin") return;
-  tenants = viewers.filter((viewer) => viewer.role === "tenant" && viewer.enabled);
-  table(byId("users"), ["账号", "类型", "状态", "操作"], viewers.filter((viewer) => viewer.role !== "admin").map((viewer) => {
+  tenants = accounts.filter((account) => account.role === "tenant" && account.enabled);
+  table(byId("users"), ["账号", "类型", "状态", "操作"], accounts.filter((account) => account.role === "tenant").map((account) => {
     const controls = element("span");
-    if (viewer.role === "viewer") controls.append(action("实例授权", "quiet", async () => {
-      selectedViewer = viewer;
-      grantPage = 1;
-      byId("grantsPanel").hidden = false;
-      byId("grantsHeading").textContent = "实例授权 · " + viewer.username;
-      await loadGrants();
-      byId("grantsPanel").scrollIntoView({block: "nearest"});
-    }));
-    controls.append(action(viewer.enabled ? "停用" : "启用", viewer.enabled ? "quiet danger" : "quiet", async () => {
-      if (viewer.enabled && !window.confirm("停用后，该账号的观看会话将立即结束。继续？")) return;
-      await request("/admin/users/" + viewer.id + "/enabled", {method: "PUT", body: {enabled: !viewer.enabled}});
+    controls.append(action(account.enabled ? "停用" : "启用", account.enabled ? "quiet danger" : "quiet", async () => {
+      if (account.enabled && !window.confirm("停用后，该账号的观看会话将立即结束。继续？")) return;
+      await request("/admin/users/" + account.id + "/enabled", {method: "PUT", body: {enabled: !account.enabled}});
       await loadAdmin();
     }));
-    return [viewer.username, viewer.role === "tenant" ? "租户" : "观看者",
-      badge(viewer.enabled ? "启用" : "已停用", viewer.enabled ? "ok" : ""), controls];
-  }), "还没有观看或租户账号");
+    return [account.username, "租户",
+      badge(account.enabled ? "启用" : "已停用", account.enabled ? "ok" : ""), controls];
+  }), "暂无租户");
   await loadRentalPool();
 }
 
@@ -577,36 +563,6 @@ function availableTemplates(host) {
 
 function templateName(name) {
   return name.startsWith("clone-0-") ? "0 号模板" : name;
-}
-
-async function loadGrants() {
-  if (!selectedViewer) return;
-  const viewer = selectedViewer;
-  const version = ++grantVersion;
-  const [grants, data] = await Promise.all([
-    request("/admin/users/" + viewer.id + "/grants").then((response) => response.json()),
-    request("/instances?page=" + grantPage + "&size=" + pageSize).then((response) => response.json()),
-  ]);
-  if (viewer !== selectedViewer || tab !== "admin" || version !== grantVersion) return;
-  const authorized = new Set(grants);
-  const pages = Math.max(1, Math.ceil(data.total / pageSize));
-  if (grantPage > pages) {
-    grantPage = pages;
-    return loadGrants();
-  }
-  byId("grantPageLabel").textContent = grantPage + " / " + pages;
-  byId("grantPrevious").disabled = grantPage <= 1;
-  byId("grantNext").disabled = grantPage >= pages;
-  table(byId("grantTable"), ["实例", "主机", "编号", "授权状态", "操作"], data.items.map((item) => {
-    const granted = authorized.has(item.id);
-    if (item.pooled && !granted) return [item.name, item.host_name, item.vm_index, "通过租约分配", "—"];
-    const status = item.pooled ? "原授权已暂停" : granted ? "已授权" : "未授权";
-    return [item.name, item.host_name, item.vm_index, status,
-      action(granted ? "撤销授权" : "授权", granted ? "quiet danger" : "secondary", async () => {
-        await request("/admin/users/" + viewer.id + "/grants/" + item.id, {method: granted ? "DELETE" : "PUT"});
-        await loadGrants();
-      })];
-  }), "主机尚未上报实例");
 }
 
 function dateTimeLabel(value) {
@@ -889,13 +845,13 @@ submit("hostForm", async (form, body) => {
   form.reset();
   await loadAdmin();
 });
-submit("viewerForm", async (form, body) => {
+submit("tenantForm", async (form, body) => {
   await request("/admin/users", {method: "POST", body});
   form.reset();
   await loadAdmin();
 });
 submit("enrollForm", async (form, body) => {
-  if (!window.confirm("加入实例池后，该实例将进入待清理，原观看授权暂停。确认加入？")) return;
+  if (!window.confirm("加入实例池后，该实例将进入待清理。确认加入？")) return;
   await request("/admin/rental-pool/" + body.instance_id + "/enroll", {method: "POST"});
   form.reset();
   await loadRentalPool();
@@ -950,12 +906,6 @@ byId("filters").addEventListener("change", () => {
 byId("filters").addEventListener("submit", (event) => event.preventDefault());
 byId("previousPage").addEventListener("click", () => { page--; loadDevices().catch(handleError); });
 byId("nextPage").addEventListener("click", () => { page++; loadDevices().catch(handleError); });
-byId("grantPrevious").addEventListener("click", () => { grantPage--; loadGrants().catch(handleError); });
-byId("grantNext").addEventListener("click", () => { grantPage++; loadGrants().catch(handleError); });
-byId("hideGrants").addEventListener("click", () => {
-  selectedViewer = null;
-  byId("grantsPanel").hidden = true;
-});
 byId("tokenDialog").addEventListener("close", () => { byId("hostToken").value = ""; });
 byId("copyToken").addEventListener("click", async () => {
   try {

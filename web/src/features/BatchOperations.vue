@@ -87,7 +87,7 @@ async function submit() {
         label +
         '？' +
         (action.value === 'enroll'
-          ? '原观看授权将暂停，实例进入待清理。'
+          ? '实例将进入待清理。'
           : power.value
             ? '可能中断租户使用。'
             : ''),

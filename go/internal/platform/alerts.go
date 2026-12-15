@@ -116,7 +116,7 @@ func (s *Server) listAlerts(w http.ResponseWriter, r *http.Request) error {
 	var items json.RawMessage
 	err := s.db.QueryRow(r.Context(), `
  WITH events AS NOT MATERIALIZED (
- SELECT a.id,h.name AS host_name,a.kind,a.affected,a.started_at,a.notified_at,a.recovered_at
+ SELECT a.id,`+displayHost+` AS host_name,a.kind,a.affected,a.started_at,a.notified_at,a.recovered_at
  FROM host_alerts a JOIN hosts h ON h.id=a.host_id WHERE a.notified_at IS NOT NULL AND h.token_hash IS NOT NULL AND h.last_seen IS NOT NULL
  ), recent AS (
  SELECT * FROM events WHERE recovered_at IS NOT NULL ORDER BY recovered_at DESC,id DESC LIMIT 20

@@ -90,7 +90,7 @@ function submit() {
         维护原因：{{ source.maintenance_reason }}。解除后保留现有租约，待清理实例需确认清理后才能出租。
       </p>
       <p v-else>
-        维护期间暂停分配，已有租约和到期停机保持不变。空闲和未入池实例转为待清理，原观看授权将暂停。
+        维护期间暂停分配，已有租约和到期停机保持不变。空闲和未入池实例转为待清理。
       </p>
       <label v-if="action === 'compensate' || (action === 'maintenance' && !source.maintenance_reason)">
         原因

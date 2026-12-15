@@ -152,6 +152,13 @@ func (s *Server) placeOrder(w http.ResponseWriter, r *http.Request) error {
 	}
 	ctx, key := r.Context(), id()
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var active bool
+		if err := tx.QueryRow(ctx, `SELECT enabled FROM users WHERE id=$1 FOR SHARE`, actor.ID).Scan(&active); err != nil {
+			return err
+		}
+		if !active {
+			return fail(409, "租户已停用")
+		}
 		var previous, plan, renew string
 		err := tx.QueryRow(ctx, `SELECT id,plan_id,COALESCE(renew_id,'') FROM orders WHERE tenant_id=$1 AND request_id=$2`, actor.ID, body.Request).Scan(&previous, &plan, &renew)
 		if err == nil {

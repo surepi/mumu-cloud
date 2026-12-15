@@ -43,6 +43,9 @@ export function templates(h?: Host) {
   return (h?.ops.templates ?? []).filter((t) => !t.startsWith('clone-0-') || h?.template_ready)
 }
 export const templateName = (t: string) => (t.startsWith('clone-0-') ? '0 号模板' : t)
+export function stockState(d: Stock) {
+  return d.reserved && !d.rental_id ? 'template' : d.state
+}
 export function stats(list: Stock[], host: Host) {
   const stock = list.filter((x) => x.host_id === host.id)
   return [

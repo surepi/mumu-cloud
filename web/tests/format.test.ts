@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest'
-import { money, stats, templates, fault, phoneTitle, rentalLabel } from '../src/shared/format'
+import { money, stats, templates, fault, phoneTitle, rentalLabel, stockState } from '../src/shared/format'
 import { point, gestureInput } from '../src/features/preview/point'
 import { annexBCodec } from '../src/features/preview/video'
 import type { Stock, Host } from '../src/api/types'
@@ -55,4 +55,12 @@ test('device names and rental status are independent of power state', () => {
   expect(rentalLabel(reserved)).toBe('已出租')
   expect(rentalLabel({ ...reserved, expired: true })).toBe('模板专用')
   expect(rentalLabel({ ...card, state: 'cleaning', reserved: true })).toBe('模板专用')
+})
+
+test('reserved templates are separate from cleanup while existing leases remain leased', () => {
+  const template = { ...phone, state: 'cleaning', reserved: true, rental_id: null }
+  const cleaning = { ...template, reserved: false }
+  const leased = { ...template, state: 'leased', rental_id: 'current' }
+  expect([template, cleaning, leased].map(stockState)).toEqual(['template', 'cleaning', 'leased'])
+  expect(stats([template, cleaning, leased], h)).toEqual([0, 1, 1, 0])
 })

@@ -46,10 +46,10 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) error {
  FROM audit a
  CROSS JOIN LATERAL (
    SELECT string_agg(DISTINCT u.username,', ' ORDER BY u.username) accounts,
-          string_agg(DISTINCT h.name,', ' ORDER BY h.name) hosts,
-          string_agg(DISTINCT h.name||' / #'||i.vm_index||' '||i.name,', ') devices,
+          string_agg(DISTINCT `+displayHost+`,', ' ORDER BY `+displayHost+`) hosts,
+          string_agg(DISTINCT `+displayHost+`||' / #'||i.vm_index||' '||i.name,', ') devices,
           bool_or($5='' OR (u.role='tenant' AND (u.id=$5 OR u.username=$5))) has_tenant,
-          bool_or($6='' OR h.id=$6 OR h.name=$6) has_host,
+          bool_or($6='' OR h.id=$6 OR h.name=$6 OR `+displayHost+`=$6) has_host,
           bool_or($7='' OR i.id=$7 OR i.vm_index=$7 OR i.name=$7) has_instance
    FROM unnest(string_to_array(a.target,'/') || ARRAY[CASE WHEN a.actor LIKE 'host:%' THEN substr(a.actor,6) END]) part(k)
    LEFT JOIN orders o ON o.id=part.k

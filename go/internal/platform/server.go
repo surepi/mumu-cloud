@@ -150,13 +150,14 @@ func (s *Server) Handler(webRoot string) (http.Handler, error) {
 		"POST /api/v1/admin/hosts/{host}/rotate":                    s.rotateHost,
 		"DELETE /api/v1/admin/hosts/{host}/token":                   s.revokeHost,
 		"GET /api/v1/admin/users":                                   s.listUsers,
+		"GET /api/v1/admin/tenants":                                 s.tenantDirectory,
+		"PUT /api/v1/admin/tenants/{tenant}":                        s.editTenant,
+		"DELETE /api/v1/admin/tenants/{tenant}":                     s.archiveTenant,
+		"POST /api/v1/admin/tenants/{tenant}/restore":               s.archiveTenant,
 		"GET /api/v1/admin/tenants/{tenant}":                        s.tenantDetail,
 		"POST /api/v1/admin/users":                                  s.createUser,
 		"PUT /api/v1/admin/users/{user}/control":                    s.setTenantControl,
 		"PUT /api/v1/admin/users/{user}/enabled":                    s.enableUser,
-		"GET /api/v1/admin/users/{user}/grants":                     s.listGrants,
-		"PUT /api/v1/admin/users/{user}/grants/{instance}":          s.grantInstance,
-		"DELETE /api/v1/admin/users/{user}/grants/{instance}":       s.revokeInstance,
 	} {
 		mux.HandleFunc(route, wrap(handler))
 	}

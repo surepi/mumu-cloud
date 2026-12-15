@@ -10,7 +10,7 @@ async function login(page: Page, user: string) {
   await page.getByPlaceholder('请输入密码').fill(password)
   await page.getByRole('button', { name: '登录', exact: true }).click()
 }
-test('isolated Go server: three roles, video, revocation and monthly order', async ({
+test('isolated Go server: admin and read-only tenants, video, revocation and monthly order', async ({
   page,
   request,
   browser,
@@ -34,7 +34,7 @@ test('isolated Go server: three roles, video, revocation and monthly order', asy
   await page.screenshot({ path: 'test-results/login.png' })
   const id = randomUUID().slice(0, 8)
   const tenant = 'tenant-' + id,
-    viewer = 'viewer-' + id
+    reader = 'reader-' + id
   const auth = await request.post('/api/v1/login', { data: { username: name, password } })
   expect(auth.ok()).toBeTruthy()
   const headers = { 'X-CSRF-Token': (await auth.json()).csrf }
@@ -43,11 +43,10 @@ test('isolated Go server: three roles, video, revocation and monthly order', asy
     expect(r.ok(), path + ' ' + r.status()).toBeTruthy()
     return r
   }
-  for (const [role, username] of [
-    ['tenant', tenant],
-    ['viewer', viewer],
-  ])
-    await post('/admin/users', { username, password, role })
+  for (const username of [tenant, reader]) {
+    const created = await (await post('/admin/users', { username, password })).json()
+    expect(created.role).toBe('tenant')
+  }
   const host = await (await post('/admin/hosts', { name: 'Windows · ' + id })).json()
   const agent = { Authorization: 'Bearer ' + host.token }
   const report = {
@@ -80,10 +79,18 @@ test('isolated Go server: three roles, video, revocation and monthly order', asy
   const phone = listing[0],
     stock = listing[1]
   const account = (await (await request.get('/api/v1/admin/users')).json()).find(
-    (u: { username: string }) => u.username === viewer,
+    (u: { username: string }) => u.username === reader,
   )
-  const grant = '/api/v1/admin/users/' + account.id + '/grants/' + phone.id
-  expect((await request.put(grant, { headers })).ok()).toBeTruthy()
+  const firstPool = '/admin/rental-pool/' + phone.id
+  await post(firstPool + '/enroll')
+  await post(firstPool + '/confirm-cleanup', { cleaned: true })
+  const initialLease = await (
+    await post('/admin/rentals', {
+      instance_id: phone.id,
+      tenant_id: account.id,
+      ends_at: new Date(Date.now() + 3600000).toISOString(),
+    })
+  ).json()
   const pool = '/admin/rental-pool/' + stock.id
   await post(pool + '/enroll')
   await post(pool + '/confirm-cleanup', { cleaned: true })
@@ -106,22 +113,28 @@ test('isolated Go server: three roles, video, revocation and monthly order', asy
   await page.getByText('Agent 日志与配置', { exact: true }).click()
   await expect(page.getByText('实际 版本 1 · 并发 6', { exact: false })).toBeVisible()
   await page.getByRole('dialog').getByLabel('关闭', { exact: true }).click()
-  await page.getByText('账号与授权', { exact: true }).click()
-  await expect(page.getByText(viewer, { exact: true })).toBeVisible()
+  await page.getByText('租户管理', { exact: true }).click()
+  await expect(page.getByText(reader, { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '新建租户' }).click()
+  await expect(page.getByRole('dialog').getByRole('combobox')).toHaveCount(0)
+  await expect(page.getByText('实例授权')).toHaveCount(0)
+  await page.getByRole('dialog').getByLabel('关闭', { exact: true }).click()
   await page.getByText('库存与租约', { exact: true }).click()
   await expect(page.getByRole('button', { name: '发出租约' })).toBeVisible()
   const vc = await browser.newContext()
   const a = await vc.newPage()
   observe(a)
-  await login(a, viewer)
+  await login(a, reader)
   await expect(a.getByText('共 1 台')).toBeVisible()
   await a.goto('/#/admin/users')
-  await expect(a).toHaveURL(/watch/)
+  await expect(a).toHaveURL(/phones/)
+  await a.goto('/#/watch')
+  await expect(a).toHaveURL(/phones/)
   const b = await vc.newPage()
   observe(b)
   await b.goto('/')
   for (const p of [a, b]) {
-    await p.getByText('实时预览').click()
+    await p.getByText('观看云手机').click()
     await expect(p.locator('.preview')).toBeVisible()
   }
   await expect.poll(async () => (await sync()).length).toBe(1)
@@ -173,7 +186,7 @@ test('isolated Go server: three roles, video, revocation and monthly order', asy
   await a.getByLabel('关闭预览').click()
   expect((await sync())[0].id).toBe(task.id)
   await expect(b.locator('canvas')).toBeVisible()
-  await request.delete(grant, { headers })
+  await post('/rentals/' + initialLease.id + '/return')
   await expect(b.locator('.preview')).toHaveCount(0, { timeout: 9500 })
   expect(await sync()).toHaveLength(0)
   ws.close()
@@ -221,7 +234,7 @@ test('isolated Go server: three roles, video, revocation and monthly order', asy
       await page.locator('.records').evaluate((el) => el.scrollWidth - el.clientWidth),
     ).toBeLessThanOrEqual(1)
   }
-  await page.getByText('账号与授权', { exact: true }).click()
+  await page.getByText('租户管理', { exact: true }).click()
   const accountRow = page.locator('tr').filter({ hasText: tenant })
   const toggle = accountRow.getByRole('switch')
   await expect(toggle).toHaveAttribute('aria-checked', 'false')
@@ -348,12 +361,12 @@ test('isolated Go server: three roles, video, revocation and monthly order', asy
   await expect(page.locator('.records tbody tr').first()).toContainText(tenant)
   await mobile.getByRole('button', { name: '退出登录', exact: true }).click()
   await expect(mobile.getByText('登录控制台')).toBeVisible()
-  await login(mobile, viewer)
-  await expect(mobile.getByText('授权实例', { exact: true }).first()).toBeVisible()
+  await login(mobile, reader)
+  await expect(mobile.getByText('我的云手机', { exact: true }).first()).toBeVisible()
   await expect(mobile.locator('.phone')).toHaveCount(0)
-  await expect(mobile.getByText('购买月卡')).toHaveCount(0)
-  await page.getByText('账号与授权', { exact: true }).click()
-  await page.locator('tbody tr').filter({ hasText: viewer }).getByText('账号安全').click()
+  await expect(mobile.getByText('购买月卡')).toBeVisible()
+  await page.getByText('租户管理', { exact: true }).click()
+  await page.locator('tbody tr').filter({ hasText: reader }).getByText('账号安全').click()
   await page.getByRole('button', { name: '全部下线', exact: true }).click()
   await expect(mobile.getByText('登录控制台')).toBeVisible({ timeout: 9000 })
   await mobile.close()

@@ -86,9 +86,8 @@ func TestVideoWebSocketRelayAndRevocation(t *testing.T) {
 	host := decode[map[string]string](t, admin.request(t, "POST", "/api/v1/admin/hosts", map[string]string{"name": "pilot"}, nil, 201))
 	agent.token = host["token"]
 	account := decode[map[string]string](t, admin.request(t, "POST", "/api/v1/admin/users",
-		map[string]string{"username": "viewer", "password": password, "role": "viewer"}, nil, 201))
+		map[string]string{"username": "viewer", "password": password, "role": "tenant"}, nil, 201))
 	viewer.login(t, "viewer", password)
-	admin.request(t, "PUT", "/api/v1/admin/users/"+account["id"]+"/control", map[string]bool{"enabled": true}, nil, 409)
 	report := report{RunID: id(), Version: "test", Video: true, Input: true, Instances: []reportedInstance{
 		{Local: "vm", Name: "pilot", Index: "3", State: "ready"},
 	}}
@@ -106,8 +105,7 @@ func TestVideoWebSocketRelayAndRevocation(t *testing.T) {
 		t.Fatal("missing shortcut capability")
 	}
 	device := devices.Items[0].ID
-	grant := "/api/v1/admin/users/" + account["id"] + "/grants/" + device
-	admin.request(t, "PUT", grant, nil, nil, 204)
+	lease := issuePreviewLease(t, admin, device, account["id"])
 	open := func() string {
 		response := decode[map[string]string](t, viewer.request(t, "POST", "/api/v1/instances/"+device+"/previews", nil, nil, 201))
 		if response["mode"] != "video" {
@@ -243,7 +241,7 @@ func TestVideoWebSocketRelayAndRevocation(t *testing.T) {
 	if result := sync(); len(result) != 1 || result[0].ID != assigned[0].ID {
 		t.Fatal("closing first viewer reset the shared stream")
 	}
-	admin.request(t, "DELETE", grant, nil, nil, 204)
+	admin.request(t, "POST", "/api/v1/rentals/"+lease+"/return", nil, nil, 204)
 	read, done := context.WithTimeout(ctx, 3*time.Second)
 	defer done()
 	if _, _, err := second.Read(read); err == nil || read.Err() != nil {

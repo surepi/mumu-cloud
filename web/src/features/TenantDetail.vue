@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { ref, watch, computed } from 'vue'
 import { api, useData } from '../api'
-import type { User, Order } from '../api/types'
+import type { Tenant, Order } from '../api/types'
 import { date, money, states } from '../shared/format'
 import Modal from '../shared/Modal.vue'
 import Pager from '../shared/Pager.vue'
 
-const props = defineProps<{ tenant: User }>()
+const props = defineProps<{ tenant: Tenant }>()
 defineEmits(['close'])
 interface Detail {
   enabled: boolean
@@ -68,7 +68,14 @@ function toggleHistory() {
   <Modal :title="'租户详情 · ' + tenant.username" @close="$emit('close')">
     <p v-if="error" role="alert" class="alert error">{{ error }}</p>
     <template v-if="data">
-      <p v-if="!data.enabled" class="alert">账号已停用，租约仍按原期限计算。</p>
+      <div class="grant" v-if="tenant.nickname || tenant.contact || tenant.note">
+        <strong>客户资料 · 仅管理员可见</strong>
+        <small v-if="tenant.nickname">昵称　{{ tenant.nickname }}</small>
+        <small v-if="tenant.contact">联系方式　{{ tenant.contact }}</small>
+        <small class="note" v-if="tenant.note">内部备注　{{ tenant.note }}</small>
+      </div>
+      <p v-if="tenant.deleted_at" class="alert">已于 {{ date(tenant.deleted_at) }} 移入回收站。</p>
+      <p v-else-if="!data.enabled" class="alert">账号已停用，租约仍按原期限计算。</p>
       <h3>在租实例 · {{ data.rentals.length }}</h3>
       <p v-if="!data.rentals.length">暂无生效租约</p>
       <div class="grant" v-for="d in data.rentals" :key="d.id">
@@ -112,3 +119,12 @@ function toggleHistory() {
     <p v-else-if="!error">正在加载…</p>
   </Modal>
 </template>
+
+<style scoped>
+.grant {
+  overflow-wrap: anywhere;
+}
+.note {
+  white-space: pre-wrap;
+}
+</style>

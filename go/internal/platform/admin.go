@@ -212,7 +212,7 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) error {
 	if _, err := s.identify(r, false, true); err != nil {
 		return err
 	}
-	rows, err := s.db.Query(r.Context(), `SELECT id,username,role,enabled,tenant_control FROM users ORDER BY username`)
+	rows, err := s.db.Query(r.Context(), `SELECT id,username,role,enabled,tenant_control FROM users WHERE deleted_at IS NULL ORDER BY username`)
 	if err != nil {
 		return err
 	}
@@ -238,6 +238,7 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) error {
 	}
 	var body struct {
 		credentials
+		tenantProfile
 		Role string `json:"role"`
 	}
 	if err := readJSON(w, r, 4096, &body); err != nil {
@@ -246,10 +247,13 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) error {
 	if !validUsername(body.Username) || !validNewPassword(body.Password) {
 		return fail(422, "账号或密码格式无效")
 	}
-	if body.Role == "" {
-		body.Role = "viewer"
+	if err := body.validate(); err != nil {
+		return err
 	}
-	if body.Role != "viewer" && body.Role != "tenant" {
+	if body.Role == "" {
+		body.Role = "tenant"
+	}
+	if body.Role != "tenant" {
 		return fail(422, "账号类型无效")
 	}
 	select {
@@ -262,10 +266,10 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) error {
 	key := id()
 	ctx := r.Context()
 	if err := s.adminWrite(r, func(tx pgx.Tx, actor user) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO users(id,username,password_hash,role) VALUES($1,$2,$3,$4)`, key, body.Username, hash, body.Role); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO users(id,username,password_hash,role,nickname,contact,internal_note) VALUES($1,$2,$3,$4,$5,$6,$7)`, key, body.Username, hash, body.Role, body.Nickname, body.Contact, body.Note); err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-				return fail(409, "账号已存在")
+				return fail(409, "用户名已被使用，请检查租户和回收站")
 			}
 			return err
 		}
@@ -289,7 +293,7 @@ func (s *Server) setTenantControl(w http.ResponseWriter, r *http.Request) error 
 	}
 	ctx, key, enabled := r.Context(), r.PathValue("user"), *body.Enabled
 	if err := s.adminWrite(r, func(tx pgx.Tx, actor user) error {
-		result, err := tx.Exec(ctx, `UPDATE users SET tenant_control=$2 WHERE id=$1 AND role='tenant' AND (enabled OR NOT $2)`, key, enabled)
+		result, err := tx.Exec(ctx, `UPDATE users SET tenant_control=$2 WHERE id=$1 AND role='tenant' AND deleted_at IS NULL AND (enabled OR NOT $2)`, key, enabled)
 		if err != nil {
 			return err
 		}
@@ -332,7 +336,7 @@ func (s *Server) enableUser(w http.ResponseWriter, r *http.Request) error {
 	ctx, key, enabled := r.Context(), r.PathValue("user"), *body.Enabled
 	if err := s.adminWrite(r, func(tx pgx.Tx, actor user) error {
 		var role string
-		err := tx.QueryRow(ctx, `UPDATE users SET enabled=$1 WHERE id=$2 AND role IN ('viewer','tenant') RETURNING role`, enabled, key).Scan(&role)
+		err := tx.QueryRow(ctx, `UPDATE users SET enabled=$1 WHERE id=$2 AND role='tenant' AND deleted_at IS NULL RETURNING role`, enabled, key).Scan(&role)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fail(404, "")
 		}
@@ -351,82 +355,6 @@ func (s *Server) enableUser(w http.ResponseWriter, r *http.Request) error {
 		if !enabled {
 			s.run.stop(func(view preview) bool { return view.user == key })
 		}
-	}); err != nil {
-		return err
-	}
-	w.WriteHeader(204)
-	return nil
-}
-
-func (s *Server) listGrants(w http.ResponseWriter, r *http.Request) error {
-	if _, err := s.identify(r, false, true); err != nil {
-		return err
-	}
-	ctx, key := r.Context(), r.PathValue("user")
-	var viewer bool
-	if err := s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND role='viewer')`, key).Scan(&viewer); err != nil {
-		return err
-	}
-	if !viewer {
-		return fail(404, "")
-	}
-	rows, err := s.db.Query(ctx, `SELECT instance_id FROM grants WHERE user_id=$1 ORDER BY instance_id`, key)
-	if err != nil {
-		return err
-	}
-	values, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return err
-	}
-	if values == nil {
-		values = []string{}
-	}
-	writeJSON(w, 200, values)
-	return nil
-}
-
-func (s *Server) grantInstance(w http.ResponseWriter, r *http.Request) error {
-	ctx, viewer, instance := r.Context(), r.PathValue("user"), r.PathValue("instance")
-	if err := s.adminWrite(r, func(tx pgx.Tx, actor user) error {
-		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND role='viewer')`, viewer).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
-			return fail(404, "")
-		}
-		if _, err := accessEnd(ctx, tx, actor, instance); err != nil {
-			return err
-		}
-		var pooled bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM rental_pool WHERE instance_id=$1)`, instance).Scan(&pooled); err != nil {
-			return err
-		}
-		if pooled {
-			return fail(409, "入池实例由租约授权")
-		}
-		result, err := tx.Exec(ctx, `INSERT INTO grants(user_id,instance_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, viewer, instance)
-		if err != nil || result.RowsAffected() == 0 {
-			return err
-		}
-		return audit(ctx, tx, actor, "grant.added", viewer+"/"+instance)
-	}, nil); err != nil {
-		return err
-	}
-	w.WriteHeader(204)
-	return nil
-}
-
-func (s *Server) revokeInstance(w http.ResponseWriter, r *http.Request) error {
-	ctx, viewer, instance := r.Context(), r.PathValue("user"), r.PathValue("instance")
-	if err := s.adminWrite(r, func(tx pgx.Tx, actor user) error {
-		result, err := tx.Exec(ctx, `DELETE FROM grants WHERE user_id=$1 AND instance_id=$2`, viewer, instance)
-		if err != nil || result.RowsAffected() == 0 {
-			return err
-		}
-		return audit(ctx, tx, actor, "grant.revoked", viewer+"/"+instance)
-	}, func() {
-		s.run.stop(func(view preview) bool { return view.user == viewer && view.instance == instance })
 	}); err != nil {
 		return err
 	}

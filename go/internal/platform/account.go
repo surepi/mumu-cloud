@@ -34,7 +34,7 @@ func (s *Server) accountTarget(r *http.Request, write bool) (user, string, error
 		return actor, actor.ID, nil
 	}
 	var ok bool
-	err = s.db.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND role IN ('tenant','viewer'))`, key).Scan(&ok)
+	err = s.db.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND role='tenant' AND deleted_at IS NULL)`, key).Scan(&ok)
 	if err == nil && !ok {
 		err = fail(404, "账号不存在或不允许管理")
 	}
@@ -89,7 +89,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 		return fail(403, "会话已变化")
 	}
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		result, err := tx.Exec(ctx, `UPDATE users SET password_hash=$1 WHERE id=$2 AND password_hash=$3`, hash, target, stored)
+		result, err := tx.Exec(ctx, `UPDATE users SET password_hash=$1 WHERE id=$2 AND password_hash=$3 AND deleted_at IS NULL`, hash, target, stored)
 		if err != nil {
 			return err
 		}

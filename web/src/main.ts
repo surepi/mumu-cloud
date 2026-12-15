@@ -11,7 +11,6 @@ const phones = () => import('./features/Phones.vue'),
 const routes = [
   { path: '/login', component: Login, meta: { title: '登录' } },
   { path: '/phones', component: phones, meta: { role: 'tenant', title: '我的云手机' } },
-  { path: '/watch', component: phones, meta: { role: 'viewer', title: '授权实例' } },
   { path: '/orders', component: orders, meta: { role: 'tenant', title: '月卡与订单' } },
   {
     path: '/admin/hosts',
@@ -28,7 +27,7 @@ const routes = [
   {
     path: '/admin/users',
     component: () => import('./features/Users.vue'),
-    meta: { role: 'admin', title: '账号与授权' },
+    meta: { role: 'admin', title: '租户管理' },
   },
   {
     path: '/admin/audit',
@@ -40,7 +39,7 @@ const routes = [
 const app = createApp(App).use(createPinia())
 const router = createRouter({ history: createWebHashHistory(), routes, scrollBehavior: () => ({ top: 0 }) })
 const auth = useAuth()
-const home: Record<Role, string> = { tenant: '/phones', viewer: '/watch', admin: '/admin/hosts' }
+const home: Record<Role, string> = { tenant: '/phones', admin: '/admin/hosts' }
 router.beforeEach((to) => {
   const u = auth.user
   if (!u) return to.path === '/login' || { path: '/login', query: { next: to.path } }

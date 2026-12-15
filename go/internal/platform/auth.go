@@ -194,7 +194,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 	if err := pgx.BeginFunc(r.Context(), s.db, func(tx pgx.Tx) error {
 		var enabled bool
 		var current string
-		if err := tx.QueryRow(r.Context(), `SELECT enabled,password_hash FROM users WHERE id=$1 FOR UPDATE`, result.ID).Scan(&enabled, &current); err != nil {
+		if err := tx.QueryRow(r.Context(), `SELECT enabled AND username=$2,password_hash FROM users WHERE id=$1 FOR UPDATE`, result.ID, body.Username).Scan(&enabled, &current); err != nil {
 			return err
 		}
 		if !enabled || current != stored {

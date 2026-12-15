@@ -48,6 +48,10 @@ const groups: Record<string, string> = {
 const actions: Record<string, string> = {
   control_enabled: '允许屏幕操控和双向剪贴板',
   control_disabled: '关闭屏幕操控和双向剪贴板',
+  edited: '编辑资料',
+  renamed: '修改登录名',
+  archived: '移入回收站',
+  restored: '恢复账号',
   issued: '发租',
   transferred: '换机',
   compensated: '故障补偿',
@@ -140,7 +144,7 @@ function clear() {
         </label>
         <input aria-label="操作者" placeholder="操作者" v-model="filters.actor" />
         <input aria-label="租户" placeholder="租户名或 ID" v-model="filters.tenant" />
-        <input aria-label="主机" placeholder="主机名或 ID" v-model="filters.host" />
+        <input aria-label="主机" placeholder="设备名、别名或主机 ID" v-model="filters.host" />
         <input aria-label="实例" placeholder="实例编号、名称或 ID" v-model="filters.instance" />
         <input aria-label="目标" placeholder="任务或目标编号" v-model="filters.target" />
         <input

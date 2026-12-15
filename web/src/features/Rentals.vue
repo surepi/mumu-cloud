@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import { Plus } from 'lucide-vue-next'
 import { api, useData, useAction } from '../api'
 import type { Host, Stock, User } from '../api/types'
-import { date, states, templates, active, fault } from '../shared/format'
+import { date, states, templates, active, fault, stockState } from '../shared/format'
 import Page from '../shared/Page.vue'
 import Modal from '../shared/Modal.vue'
 import BatchOperations from './BatchOperations.vue'
@@ -25,6 +25,7 @@ const { busy, run } = useAction()
 const labels: Record<string, string> = {
   unlisted: '未入池',
   cleaning: '待清理',
+  template: '模板专用',
   available: '空闲',
   leased: '已出租',
   retired: '已退役',
@@ -44,11 +45,14 @@ const rows = computed(
     data.value?.pool.filter(
       (d) =>
         (!filter.value ||
-          filter.value === d.state ||
+          filter.value === stockState(d) ||
           (filter.value === 'maintenance' && d.maintenance_reason) ||
           (filter.value === 'due' && d.reminder_days) ||
           (filter.value === 'today' && d.reminder_days === 1)) &&
-        (title(d) + ' ' + (d.tenant || '')).toLowerCase().includes(search.value.trim().toLowerCase()),
+        [title(d), d.tenant, d.host_id, data.value?.hosts.get(d.host_id)?.alias]
+          .join(' ')
+          .toLowerCase()
+          .includes(search.value.trim().toLowerCase()),
     ) ?? [],
 )
 const available = computed(
@@ -102,7 +106,7 @@ function submit() {
 }
 function change(d: Stock, action: 'enroll' | 'confirm-cleanup' | 'return') {
   const confirmText = {
-    enroll: '入池后原观看授权将暂停，实例进入待清理。',
+    enroll: '入池后实例进入待清理。',
     'confirm-cleanup': '此操作不会清除数据。请确认已经清理租户数据并可重新出租。',
     return: '结束租约将立即撤销访问权限。',
   }
@@ -206,7 +210,7 @@ function serviceSaved() {
                           : '',
                   ]"
                 >
-                  {{ d.reserved ? (d.rental_id ? '到期转模板' : '模板专用') : labels[d.state] }}
+                  {{ d.reserved && d.rental_id ? '到期转模板' : labels[stockState(d)] }}
                 </span>
               </td>
               <td data-label="设备状态">

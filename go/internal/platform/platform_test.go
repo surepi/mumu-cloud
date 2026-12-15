@@ -182,7 +182,7 @@ func TestPostgreSQLMigrationAndPreview(t *testing.T) {
 		"grants":[{"user_id":"legacy-viewer","instance_id":"legacy-device"}],
 		"audit":[{"id":17,"occurred":1700000000,"actor":"admin","action":"grant.added","target":"legacy-viewer/legacy-device"}]}`, password, password, digest(hostKey))
 	counts, err := store.Import(ctx, db, strings.NewReader(imported))
-	if err != nil || counts["grants"] != 1 || counts["audit"] != 1 {
+	if err != nil || counts["users"] != 2 || counts["audit"] != 1 {
 		t.Fatalf("import: %v %v", counts, err)
 	}
 	if _, err := store.Import(ctx, db, strings.NewReader(imported)); err == nil {
@@ -205,14 +205,16 @@ func TestPostgreSQLMigrationAndPreview(t *testing.T) {
 	anonymous.request(t, "GET", "/", nil, nil, 200)
 	anonymous.request(t, "GET", "/api/v1/instances", nil, nil, 401)
 	admin.login(t, "admin", "migration-test-password")
+	viewer.request(t, "POST", "/api/v1/login", credentials{"viewer", "migration-test-password"}, nil, 401)
+	admin.request(t, "PUT", "/api/v1/admin/users/legacy-viewer/enabled", map[string]bool{"enabled": true}, nil, 204)
 	viewer.login(t, "viewer", "migration-test-password")
 	type listing struct {
 		Items []instance `json:"items"`
 		Total int        `json:"total"`
 	}
 	result := decode[listing](t, viewer.request(t, "GET", "/api/v1/instances", nil, nil, 200))
-	if result.Total != 1 || result.Items[0].ID != "legacy-device" || result.Items[0].Online {
-		t.Fatalf("imported grant/status: %+v", result)
+	if result.Total != 0 {
+		t.Fatalf("retired grant gave access: %+v", result)
 	}
 
 	protocol := report{RunID: id(), Version: "test"}
@@ -239,6 +241,7 @@ func TestPostgreSQLMigrationAndPreview(t *testing.T) {
 		t.Fatalf("dynamic seven/pagination: %+v", all)
 	}
 	viewer.request(t, "POST", "/api/v1/instances/"+all.Items[1].ID+"/previews", nil, nil, 404)
+	lease := issuePreviewLease(t, admin, "legacy-device", "legacy-viewer")
 	open := func() string {
 		data := viewer.request(t, "POST", "/api/v1/instances/legacy-device/previews", nil, nil, 201)
 		return "/api/v1/previews/" + decode[map[string]string](t, data)["id"]
@@ -272,15 +275,23 @@ func TestPostgreSQLMigrationAndPreview(t *testing.T) {
 	if result := send(); len(result) != 1 || result[0].ID != tasks[0].ID {
 		t.Fatal("closed second viewer's task")
 	}
-	admin.request(t, "DELETE", "/api/v1/admin/users/legacy-viewer/grants/legacy-device", nil, nil, 204)
+	admin.request(t, "POST", "/api/v1/rentals/"+lease+"/return", nil, nil, 204)
 	viewer.request(t, "GET", b+"/frame", nil, nil, 404)
 	if len(send()) != 0 {
-		t.Fatal("capture continued after grant revocation")
+		t.Fatal("capture continued after lease termination")
 	}
 	admin.request(t, "DELETE", "/api/v1/admin/hosts/legacy-host/token", nil, nil, 204)
 	agent.request(t, "POST", "/agent/v1/sync", protocol, nil, 401)
 	var audits int
-	if err := db.QueryRow(ctx, `SELECT count(*) FROM audit WHERE id>17`).Scan(&audits); err != nil || audits != 2 {
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM audit WHERE id>17`).Scan(&audits); err != nil || audits != 6 {
 		t.Fatalf("audit sequence migration: %d %v", audits, err)
 	}
+}
+
+func issuePreviewLease(t *testing.T, admin *tester, device, tenant string) string {
+	t.Helper()
+	pool := "/api/v1/admin/rental-pool/" + device
+	admin.request(t, "POST", pool+"/enroll", nil, nil, 204)
+	admin.request(t, "POST", pool+"/confirm-cleanup", map[string]bool{"cleaned": true}, nil, 204)
+	return decode[map[string]any](t, admin.request(t, "POST", "/api/v1/admin/rentals", map[string]any{"instance_id": device, "tenant_id": tenant, "ends_at": time.Now().Add(time.Hour)}, nil, 201))["id"].(string)
 }

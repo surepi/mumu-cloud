@@ -29,7 +29,7 @@ func TestInstancePowerRequiresAdminAndCurrentAgentRun(t *testing.T) {
 	admin, viewer := newTester(server.URL), newTester(server.URL)
 	admin.login(t, "operator", password)
 	admin.request(t, "POST", "/api/v1/admin/users",
-		map[string]string{"username": "power-viewer", "password": password, "role": "viewer"}, nil, 201)
+		map[string]string{"username": "power-viewer", "password": password, "role": "tenant"}, nil, 201)
 	viewer.login(t, "power-viewer", password)
 	makeHost := func(name string) *tester {
 		host := decode[map[string]string](t, admin.request(t, "POST", "/api/v1/admin/hosts", map[string]string{"name": name}, nil, 201))

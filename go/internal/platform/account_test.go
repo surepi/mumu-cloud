@@ -99,6 +99,9 @@ func TestAccountSessionsPasswordAndAudit(t *testing.T) {
 	}
 	a.login(t, "renter", reset)
 	other.request(t, "GET", "/api/v1/session", nil, nil, 200)
+	if _, err = db.Exec(ctx, `UPDATE hosts SET agent_info='{"device_name":"WIN-01"}' WHERE id='host1'`); err != nil {
+		t.Fatal(err)
+	}
 	const log = "/api/v1/admin/audit"
 	a.request(t, "GET", log, nil, nil, 403)
 	admin.request(t, "GET", log+"?from=invalid", nil, nil, 422)
@@ -113,11 +116,17 @@ func TestAccountSessionsPasswordAndAudit(t *testing.T) {
 			Total int
 			Items []map[string]any
 		}](t, raw)
+		if strings.Contains(q, "action=rental") && n > 0 && (len(d.Items) == 0 || d.Items[0]["hosts"] != "WIN-01" || d.Items[0]["devices"] != "WIN-01 / #1 Phone") {
+			t.Fatal(q, d)
+		}
 		if d.Total != total || len(d.Items) != n {
 			t.Fatal(q, d)
 		}
 	}
 	auditPage("?actor=operator&action=rental&tenant=renter&host=windows&instance=1", 1, 1)
+	auditPage("?action=rental&host=WIN-01", 1, 1)
+	auditPage("?action=rental&host=host1", 1, 1)
+	auditPage("?action=rental&host=WIN-02", 0, 0)
 	auditPage("?action=password&tenant=renter&size=1&page=2", 2, 1)
 	auditPage("?action=session.revoked&tenant=renter", 3, 3)
 	auditPage("?action=password&tenant=other", 0, 0)

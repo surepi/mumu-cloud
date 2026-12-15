@@ -159,11 +159,23 @@ func TestRentalServiceLifecycle(t *testing.T) {
 	if !pool("b").EndsAt.Equal(end.Add(720 * time.Hour)) {
 		t.Fatal("pending renewal lost")
 	}
+	exec(`UPDATE hosts SET agent_info='{"device_name":"WIN-02"}' WHERE id='h2'`)
+	if pool("b").Host != "WIN-02" || pool("a").Host != "one" {
+		t.Fatal("wrong device name or alias fallback")
+	}
 	detail := decode[struct {
+		Rentals       []map[string]any
 		Compensations []map[string]any
 		Orders        []map[string]any
 	}](t, admin.request(t, "GET", "/api/v1/admin/tenants/"+tenant, nil, nil, 200))
-	if len(detail.Compensations) != 1 || len(detail.Orders) != 2 || detail.Orders[0]["host_name"] != "two" || detail.Orders[1]["host_name"] != "one" {
+	activeHosts := map[string]string{}
+	for _, r := range detail.Rentals {
+		activeHosts[r["instance_id"].(string)] = r["host_name"].(string)
+	}
+	if activeHosts["b"] != "WIN-02" || activeHosts["zero"] != "one" {
+		t.Fatal(activeHosts)
+	}
+	if len(detail.Compensations) != 1 || len(detail.Orders) != 2 || detail.Orders[0]["host_name"] != "WIN-02" || detail.Orders[1]["host_name"] != "one" {
 		t.Fatal(detail)
 	}
 }

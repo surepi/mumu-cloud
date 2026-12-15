@@ -36,7 +36,7 @@ func (s *Server) tenantDetail(w http.ResponseWriter, r *http.Request) error {
  SELECT json_build_object(
    'id',u.id,'username',u.username,'enabled',u.enabled,
    'rentals',COALESCE((SELECT json_agg(d ORDER BY d.ends_at,d.id) FROM (
-     SELECT r.id,r.instance_id,r.starts_at,r.ends_at,i.name,i.vm_index,h.name AS host_name,
+     SELECT r.id,r.instance_id,r.starts_at,r.ends_at,i.name,i.vm_index,`+displayHost+` AS host_name,
        ceil(extract(epoch FROM r.ends_at-statement_timestamp())) AS remaining_seconds,
        (h.template_identity IS NOT NULL AND i.vm_index='0') AS reserved,
        CASE WHEN h.token_hash IS NULL OR h.last_seen IS NULL OR h.last_seen<=$5 OR NOT h.discovery_ok
@@ -45,7 +45,7 @@ func (s *Server) tenantDetail(w http.ResponseWriter, r *http.Request) error {
      WHERE r.tenant_id=u.id AND r.status='active' AND r.ends_at>statement_timestamp()
    ) d),'[]'),
    'compensations',COALESCE((SELECT json_agg(c ORDER BY c.created_at DESC) FROM (
-     SELECT x.created_at,x.hours,x.reason,x.previous_end,x.new_end,i.vm_index,h.name AS host_name,a.username AS actor
+     SELECT x.created_at,x.hours,x.reason,x.previous_end,x.new_end,i.vm_index,`+displayHost+` AS host_name,a.username AS actor
      FROM rental_compensations x JOIN rentals r ON r.id=x.rental_id JOIN users a ON a.id=x.actor_id
      JOIN instances i ON i.id=r.instance_id JOIN hosts h ON h.id=i.host_id
      WHERE r.tenant_id=u.id ORDER BY x.created_at DESC,x.request_id DESC LIMIT 20
@@ -53,7 +53,7 @@ func (s *Server) tenantDetail(w http.ResponseWriter, r *http.Request) error {
    'total',(SELECT count(*) FROM history),
    'orders',COALESCE((SELECT json_agg(o ORDER BY o.created_at DESC,o.id DESC) FROM (
      SELECT a.id,a.created_at,a.confirmed_at,a.cancelled_at,a.renew_id,a.rental_id,a.receipt,
-       a.granted_until,p.name,p.days,p.cents,i.vm_index,h.name AS host_name
+       a.granted_until,p.name,p.days,p.cents,i.vm_index,`+displayHost+` AS host_name
      FROM history a JOIN plans p ON p.id=a.plan_id
      LEFT JOIN rentals r ON r.id=COALESCE(a.rental_id,a.renew_id) AND r.tenant_id=a.tenant_id
      LEFT JOIN instances i ON i.id=r.instance_id LEFT JOIN hosts h ON h.id=i.host_id

@@ -75,7 +75,7 @@ func (s *Server) listPool(w http.ResponseWriter, r *http.Request) error {
 // A nil id list selects the inventory. Instance cards only need the current page.
 func (s *Server) poolDevices(ctx context.Context, cutoff time.Time, ids []string) ([]poolDevice, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT i.id,i.name,i.vm_index,h.name,h.id,COALESCE(p.state,'unlisted'),`+readySQL("$1")+`
+		SELECT i.id,i.name,i.vm_index,`+displayHost+`,h.id,COALESCE(p.state,'unlisted'),`+readySQL("$1")+`
  AND NOT EXISTS(SELECT 1 FROM instance_power_tasks t WHERE t.instance_id=i.id AND t.status IN ('queued','running'))
  AND NOT EXISTS(SELECT 1 FROM host_jobs j WHERE j.host_id=i.host_id AND j.status IN ('queued','running')),i.auto_discovered,r.id,u.username,
  -- On admin cards, keep the last expiry visible until cleanup. Never reuse a previous tenant's identity.
@@ -94,7 +94,7 @@ func (s *Server) poolDevices(ctx context.Context, cutoff time.Time, ids []string
 		LEFT JOIN rentals r ON r.instance_id=p.instance_id AND r.status='active'
 		LEFT JOIN users u ON u.id=r.tenant_id
 		WHERE ($2::text[] IS NULL AND (p.instance_id IS NOT NULL OR NOT i.auto_discovered OR i.state<>'missing')) OR i.id=ANY($2)
-		ORDER BY h.name,h.id,CASE WHEN i.vm_index ~ '^[0-9]+$' THEN i.vm_index::numeric END,i.vm_index,i.id`,
+		ORDER BY `+displayHost+`,h.id,CASE WHEN i.vm_index ~ '^[0-9]+$' THEN i.vm_index::numeric END,i.vm_index,i.id`,
 		cutoff, ids)
 	if err != nil {
 		return nil, err

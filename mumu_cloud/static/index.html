@@ -78,12 +78,11 @@
           <div id="hosts"></div>
         </section>
         <section class="panel admin-panel">
-          <h2>观看与租户账号</h2>
-          <form id="viewerForm" class="inline-form">
+          <h2>租户管理</h2>
+          <form id="tenantForm" class="inline-form">
             <label>用户名<input name="username" autocomplete="off" required maxlength="80" pattern="[a-zA-Z0-9._\-]+"></label>
             <label>初始密码<input name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="256"></label>
-            <label>账号类型<select name="role"><option value="viewer">观看者</option><option value="tenant">租户</option></select></label>
-            <button class="primary">添加账号</button>
+            <button class="primary">新建租户</button>
           </form>
           <div id="users"></div>
         </section>
@@ -120,15 +119,7 @@
         <div id="adminPlans"></div>
         <div id="adminOrders"></div>
       </section>
-      <section id="grantsPanel" class="panel admin-panel" hidden>
-        <div class="section-heading"><h2 id="grantsHeading">实例授权</h2><button id="hideGrants" type="button" class="quiet">关闭</button></div>
-        <div id="grantTable"></div>
-        <div class="pagination">
-          <button id="grantPrevious" class="secondary" type="button">上一页</button>
-          <span id="grantPageLabel"></span>
-          <button id="grantNext" class="secondary" type="button">下一页</button>
-        </div>
-      </section>
+
     </section>
   </main>
 

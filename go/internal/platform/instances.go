@@ -14,11 +14,11 @@ const displayHost = `COALESCE(NULLIF(h.agent_info->>'device_name',''),h.name)`
 
 const instanceSelect = `
 	SELECT i.id,i.host_id,i.name,i.vm_index,i.last_seen,
-	    CASE WHEN $2='admin' THEN ` + displayHost + ` WHEN $2='tenant' THEN '' ELSE h.name END AS host_name,h.last_seen,h.discovery_ok,
+	    CASE WHEN $2='admin' THEN ` + displayHost + ` ELSE '' END AS host_name,h.last_seen,h.discovery_ok,
 	    h.token_hash IS NOT NULL AND h.last_seen IS NOT NULL AND h.last_seen>$1 AS online,
 	    CASE WHEN h.token_hash IS NULL OR h.last_seen IS NULL OR h.last_seen<=$1 OR NOT h.discovery_ok
 	         THEN 'unknown' ELSE i.state END AS state,
-	    i.capture_state, EXISTS(SELECT 1 FROM rental_pool p WHERE p.instance_id=i.id) AS pooled,
+	    i.capture_state,
 	    COALESCE($2='admin'
 	        AND h.power_control AND h.discovery_ok AND h.token_hash IS NOT NULL
 	        AND h.last_seen>$1 AND i.state<>'missing', false),
@@ -36,9 +36,6 @@ var scope = instanceScope("$2", "$3")
 
 func instanceScope(role, account string) string {
 	return `(` + role + `='admin' OR (
-		` + role + `='viewer' AND NOT EXISTS(SELECT 1 FROM rental_pool p WHERE p.instance_id=i.id)
-		AND EXISTS(SELECT 1 FROM grants g WHERE g.user_id=` + account + ` AND g.instance_id=i.id)
-	) OR (
 		` + role + `='tenant' AND EXISTS(SELECT 1 FROM rentals rent WHERE rent.instance_id=i.id
 			AND rent.tenant_id=` + account + ` AND rent.status='active' AND rent.ends_at>statement_timestamp())
 	))`
@@ -75,7 +72,6 @@ type instance struct {
 	CaptureState string      `json:"capture_state"`
 	FrameAt      *float64    `json:"frame_at"`
 	FrameFresh   bool        `json:"frame_fresh"`
-	Pooled       bool        `json:"pooled"`
 	PowerControl bool        `json:"power_control,omitempty"`
 	PowerAction  string      `json:"power_action,omitempty"`
 	PowerStatus  string      `json:"power_status,omitempty"`
@@ -88,7 +84,7 @@ func (s *Server) scanInstance(actor user, row pgx.Row) (instance, error) {
 	var value instance
 	var seen, hostSeen *time.Time
 	if err := row.Scan(&value.ID, &value.HostID, &value.Name, &value.Index, &seen, &value.HostName, &hostSeen,
-		&value.DiscoveryOK, &value.Online, &value.State, &value.CaptureState, &value.Pooled,
+		&value.DiscoveryOK, &value.Online, &value.State, &value.CaptureState,
 		&value.PowerControl, &value.PowerAction, &value.PowerStatus, &value.PowerDetail, &value.InputControl, &value.Shortcuts, &value.Clipboard); err != nil {
 		return value, err
 	}
@@ -172,32 +168,27 @@ func (s *Server) listInstances(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	hosts := []namedID{}
-	if user.Role == "tenant" {
+	if user.Role != "admin" {
 		writeJSON(w, 200, map[string]any{"items": items, "total": total, "hosts": hosts})
 		return nil
 	}
-	hostName := "h.name"
-	if user.Role == "admin" {
-		hostName = displayHost
-		if len(items) > 0 {
-			ids := make([]string, len(items))
-			byID := make(map[string]*instance, len(items))
-			for i := range items {
-				ids[i] = items[i].ID
-				byID[items[i].ID] = &items[i]
-			}
-			pool, err := s.poolDevices(ctx, now.Add(-hostTTL), ids)
-			if err != nil {
-				return err
-			}
-			for _, d := range pool {
-				byID[d.ID].Rental = &cardRental{State: d.State, Ready: d.Ready, Reserved: d.Reserved,
-					Tenant: d.Tenant, EndsAt: d.EndsAt, ReminderDays: d.ReminderDays, Expired: d.EndsAt != nil && !d.EndsAt.After(now)}
-			}
+	if len(items) > 0 {
+		ids := make([]string, len(items))
+		byID := make(map[string]*instance, len(items))
+		for i := range items {
+			ids[i] = items[i].ID
+			byID[items[i].ID] = &items[i]
+		}
+		pool, err := s.poolDevices(ctx, now.Add(-hostTTL), ids)
+		if err != nil {
+			return err
+		}
+		for _, d := range pool {
+			byID[d.ID].Rental = &cardRental{State: d.State, Ready: d.Ready, Reserved: d.Reserved,
+				Tenant: d.Tenant, EndsAt: d.EndsAt, ReminderDays: d.ReminderDays, Expired: d.EndsAt != nil && !d.EndsAt.After(now)}
 		}
 	}
-	hostRows, err := s.db.Query(ctx, `SELECT DISTINCT h.id,`+hostName+` FROM instances i JOIN hosts h ON h.id=i.host_id
-		WHERE `+instanceScope("$1", "$2")+` ORDER BY 2,h.id`, user.Role, user.ID)
+	hostRows, err := s.db.Query(ctx, `SELECT DISTINCT h.id,`+displayHost+` FROM instances i JOIN hosts h ON h.id=i.host_id ORDER BY 2,h.id`)
 	if err != nil {
 		return err
 	}

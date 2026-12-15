@@ -33,10 +33,6 @@ type snapshot struct {
 		Index    string   `json:"vm_index"`
 		LastSeen *float64 `json:"last_seen"`
 	} `json:"instances"`
-	Grants []struct {
-		UserID     string `json:"user_id"`
-		InstanceID string `json:"instance_id"`
-	} `json:"grants"`
 	Audit []struct {
 		ID       int64   `json:"id"`
 		Occurred float64 `json:"occurred"`
@@ -62,13 +58,13 @@ func Import(ctx context.Context, db *pgxpool.Pool, source io.Reader) (map[string
 	}
 	counts := map[string]int{
 		"users": len(data.Users), "hosts": len(data.Hosts), "instances": len(data.Instances),
-		"grants": len(data.Grants), "audit": len(data.Audit), "sessions": 0,
+		"audit": len(data.Audit), "sessions": 0,
 	}
 	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `LOCK TABLE users, hosts, instances, grants, sessions, audit IN ACCESS EXCLUSIVE MODE`); err != nil {
+		if _, err := tx.Exec(ctx, `LOCK TABLE users, hosts, instances, sessions, audit IN ACCESS EXCLUSIVE MODE`); err != nil {
 			return err
 		}
-		for _, table := range []string{"users", "hosts", "instances", "grants", "sessions", "audit"} {
+		for _, table := range []string{"users", "hosts", "instances", "sessions", "audit"} {
 			var existing int
 			if err := tx.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&existing); err != nil {
 				return err
@@ -78,6 +74,10 @@ func Import(ctx context.Context, db *pgxpool.Pool, source io.Reader) (map[string
 			}
 		}
 		for _, row := range data.Users {
+			// Match migration 017 for pre-rental snapshots.
+			if row.Role == "viewer" {
+				row.Role, row.Enabled = "tenant", false
+			}
 			if _, err := tx.Exec(ctx, `INSERT INTO users (id,username,password_hash,role,enabled) VALUES($1,$2,$3,$4,$5)`,
 				row.ID, row.Username, row.PasswordHash, row.Role, row.Enabled); err != nil {
 				return fmt.Errorf("导入用户: %w", err)
@@ -97,11 +97,6 @@ func Import(ctx context.Context, db *pgxpool.Pool, source io.Reader) (map[string
 			if _, err := tx.Exec(ctx, `INSERT INTO instances (id,host_id,local_id,name,vm_index,state,last_seen) VALUES($1,$2,$3,$4,$5,'unknown',$6)`,
 				row.ID, row.HostID, row.LocalID, row.Name, row.Index, seen); err != nil {
 				return fmt.Errorf("导入实例: %w", err)
-			}
-		}
-		for _, row := range data.Grants {
-			if _, err := tx.Exec(ctx, `INSERT INTO grants(user_id,instance_id) VALUES($1,$2)`, row.UserID, row.InstanceID); err != nil {
-				return fmt.Errorf("导入授权: %w", err)
 			}
 		}
 		for _, row := range data.Audit {

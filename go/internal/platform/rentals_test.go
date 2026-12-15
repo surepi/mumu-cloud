@@ -42,7 +42,7 @@ func TestRentalLifecycle(t *testing.T) {
 	}
 	server := httptest.NewServer(handler)
 	defer server.Close()
-	admin, oldViewer, tenantA, tenantB, agent := newTester(server.URL), newTester(server.URL), newTester(server.URL),
+	admin, tenantA, tenantB, agent := newTester(server.URL), newTester(server.URL),
 		newTester(server.URL), newTester(server.URL)
 	admin.login(t, "operator", password)
 	addUser := func(account *tester, name, role string) string {
@@ -54,7 +54,7 @@ func TestRentalLifecycle(t *testing.T) {
 		}
 		return data["id"]
 	}
-	viewerID := addUser(oldViewer, "legacy", "viewer")
+	admin.request(t, "POST", "/api/v1/admin/users", map[string]string{"username": "legacy", "role": "viewer", "password": password}, nil, 422)
 	tenantAID := addUser(tenantA, "renter-a", "tenant")
 	tenantBID := addUser(tenantB, "renter-b", "tenant")
 	host := decode[map[string]string](t, admin.request(t, "POST", "/api/v1/admin/hosts", map[string]string{"name": "test-host"}, nil, 201))
@@ -98,10 +98,11 @@ func TestRentalLifecycle(t *testing.T) {
 	if devices.Total != 2 || devices.Items[0].Index != "0" {
 		t.Fatalf("bad fixture: %+v", devices)
 	}
-	testDevice, legacyDevice := devices.Items[0].ID, devices.Items[1].ID
-	grant := "/api/v1/admin/users/" + viewerID + "/grants/"
-	admin.request(t, "PUT", grant+testDevice, nil, nil, 204)
-	admin.request(t, "PUT", grant+legacyDevice, nil, nil, 204)
+	testDevice := devices.Items[0].ID
+	retired := "/api/v1/admin/users/" + tenantAID + "/grants"
+	admin.request(t, "GET", retired, nil, nil, 404)
+	admin.request(t, "PUT", retired+"/"+testDevice, nil, nil, 404)
+	admin.request(t, "DELETE", retired+"/"+testDevice, nil, nil, 404)
 	if got := list(tenantA).Total; got != 0 {
 		t.Fatalf("unassigned tenant has %d devices", got)
 	}
@@ -109,17 +110,13 @@ func TestRentalLifecycle(t *testing.T) {
 		data := account.request(t, "POST", "/api/v1/instances/"+device+"/previews", nil, nil, 201)
 		return "/api/v1/previews/" + decode[map[string]string](t, data)["id"]
 	}
-	legacyPreview := preview(oldViewer, testDevice)
+	initialPreview := preview(admin, testDevice)
 	heartbeat()
 	pool := "/api/v1/admin/rental-pool/" + testDevice
 	tenantA.request(t, "POST", pool+"/enroll", nil, nil, 403)
 	admin.request(t, "POST", pool+"/enroll", nil, nil, 204)
 	admin.request(t, "POST", pool+"/enroll", nil, nil, 204)
-	oldViewer.request(t, "GET", legacyPreview+"/frame", nil, nil, 404)
-	if got := list(oldViewer); got.Total != 1 || got.Items[0].ID != legacyDevice {
-		t.Fatalf("viewer scope: %+v", got)
-	}
-	admin.request(t, "PUT", grant+testDevice, nil, nil, 409)
+	admin.request(t, "GET", initialPreview+"/frame", nil, nil, 404)
 	if len(heartbeat()) != 0 {
 		t.Fatal("enrolled instance kept previous capture")
 	}
@@ -212,9 +209,6 @@ func TestRentalLifecycle(t *testing.T) {
 	}
 	if got := list(renter).Items[0]; got.Rental != nil || got.HostName != "" {
 		t.Fatalf("tenant received admin card metadata: %+v", got)
-	}
-	if got := list(oldViewer).Items[0]; got.Rental != nil || got.HostName == "WIN-CARDS" {
-		t.Fatalf("viewer received admin card metadata: %+v", got)
 	}
 	if list(nonOwner).Total != 0 {
 		t.Fatal("unassigned tenant saw a rented instance")

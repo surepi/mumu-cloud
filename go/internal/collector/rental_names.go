@@ -11,7 +11,7 @@ import (
 )
 
 type rentalNameSource interface {
-	updateRentalName(context.Context, string, string) error
+	updateRentalName(context.Context, string, string) (bool, error)
 }
 
 type rentalNameChange struct {
@@ -68,7 +68,8 @@ func (r *Runner) runRentalNames(ctx context.Context) {
 				if last.prefix == change.prefix && last.retry.After(time.Now()) {
 					continue
 				}
-				if err := r.mumuNames.updateRentalName(work, change.localID, change.prefix); err != nil {
+				changed, err := r.mumuNames.updateRentalName(work, change.localID, change.prefix)
+				if err != nil {
 					if work.Err() == nil {
 						retries[change.localID] = attempt{change.prefix, time.Now().Add(30 * time.Second)}
 						if batch.report {
@@ -78,7 +79,7 @@ func (r *Runner) runRentalNames(ctx context.Context) {
 					}
 					continue
 				}
-				if batch.report {
+				if changed && batch.report {
 					r.ops.log("rental_name_verified", change.index)
 				}
 				delete(retries, change.localID)
@@ -88,35 +89,36 @@ func (r *Runner) runRentalNames(ctx context.Context) {
 	}
 }
 
-func (m *MuMu) updateRentalName(ctx context.Context, localID, prefix string) error {
+// A queued snapshot may already be stale by the time the manager is queried.
+func (m *MuMu) updateRentalName(ctx context.Context, localID, prefix string) (bool, error) {
 	binding, ok := m.lookupBinding(localID)
 	if !ok {
-		return fmt.Errorf("实例尚未在本机绑定")
+		return false, fmt.Errorf("实例尚未在本机绑定")
 	}
 	before, err := m.boundInstance(ctx, binding)
 	if err != nil {
-		return err
+		return false, err
 	}
 	desired := rentalname.Title(before.Name, binding.Index, prefix)
 	if before.Name == desired {
-		return nil
+		return false, nil
 	}
 	raw, commandErr := m.managerCommand(ctx, 4*time.Second, "rename", "-v", binding.Index, "-n", desired)
 	after, verifyErr := m.boundInstance(ctx, binding)
 	if verifyErr == nil && after.Name == desired {
-		return nil
+		return true, nil
 	}
 	if commandErr != nil {
-		return commandErr
+		return false, commandErr
 	}
 	if err := controlError(raw, binding.Index); err != nil {
-		return err
+		return false, err
 	}
 	if verifyErr != nil {
-		return verifyErr
+		return false, verifyErr
 	}
 	if after.Name != before.Name && strings.HasPrefix(desired, after.Name) {
 		_, _ = m.managerCommand(ctx, 2*time.Second, "rename", "-v", binding.Index, "-n", before.Name)
 	}
-	return fmt.Errorf("MuMuManager 未确认实例新名称")
+	return false, fmt.Errorf("MuMuManager 未确认实例新名称")
 }

@@ -28,7 +28,7 @@ import (
 )
 
 const interval = 5 * time.Second
-const Version = "go-0.8.3"
+const Version = "go-0.8.4"
 
 var credential = regexp.MustCompile(`^[A-Za-z0-9_-]{32,100}$`)
 var ErrRevoked = errors.New("主机凭据已撤销或无效")

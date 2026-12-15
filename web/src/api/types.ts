@@ -1,4 +1,4 @@
-export type Role = 'admin' | 'viewer' | 'tenant'
+export type Role = 'admin' | 'tenant'
 export interface Session {
   username: string
   csrf: string
@@ -32,7 +32,6 @@ export interface Device extends Named {
   host_online: boolean
   discovery_ok: boolean
   state: string
-  pooled: boolean
   instance_seen: number | null
   host_seen: number | null
   frame_at: number | null
@@ -137,4 +136,14 @@ export interface Order {
 export interface Shop {
   plans: Plan[]
   orders: Order[]
+}
+
+export interface Tenant extends User {
+  nickname: string
+  contact: string
+  note: string
+  profile_version: number
+  deleted_at: string | null
+  pending_order: boolean
+  leases: { vm_index: string; host_name: string; name: string; ends_at: string }[]
 }
