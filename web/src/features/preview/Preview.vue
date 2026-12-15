@@ -14,6 +14,7 @@ import {
   RotateCw,
 } from 'lucide-vue-next'
 import { useAuth, api, request, HttpError, useAction, notify } from '../../api'
+import { phoneTitle } from '../../shared/format'
 import type { Device } from '../../api/types'
 import { openLivePreview } from './video'
 import ClipboardActions from './ClipboardActions.vue'
@@ -225,7 +226,10 @@ const shortcuts = [
 <template>
   <article class="preview" ref="panel" :class="{ full }">
     <div class="row">
-      <strong>#{{ device.vm_index }} · {{ device.name }}</strong>
+      <strong>
+        {{ phoneTitle(device.vm_index, device.name) }}
+        <template v-if="admin">· {{ device.host_name }}</template>
+      </strong>
       <div class="actions">
         <button @click="full = !full" :aria-label="full ? '退出全屏' : '全屏'">
           <Minimize v-if="full" />

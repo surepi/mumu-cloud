@@ -10,8 +10,11 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+const displayHost = `COALESCE(NULLIF(h.agent_info->>'device_name',''),h.name)`
+
 const instanceSelect = `
-	SELECT i.id,i.host_id,i.name,i.vm_index,i.last_seen,h.name,h.last_seen,h.discovery_ok,
+	SELECT i.id,i.host_id,i.name,i.vm_index,i.last_seen,
+	    CASE WHEN $2='admin' THEN ` + displayHost + ` WHEN $2='tenant' THEN '' ELSE h.name END AS host_name,h.last_seen,h.discovery_ok,
 	    h.token_hash IS NOT NULL AND h.last_seen IS NOT NULL AND h.last_seen>$1 AS online,
 	    CASE WHEN h.token_hash IS NULL OR h.last_seen IS NULL OR h.last_seen<=$1 OR NOT h.discovery_ok
 	         THEN 'unknown' ELSE i.state END AS state,
@@ -46,28 +49,39 @@ type namedID struct {
 	Name string `json:"name"`
 }
 
+type cardRental struct {
+	State        string     `json:"state"`
+	Ready        bool       `json:"ready"`
+	Reserved     bool       `json:"reserved"`
+	Tenant       *string    `json:"tenant,omitempty"`
+	EndsAt       *time.Time `json:"ends_at,omitempty"`
+	ReminderDays int        `json:"reminder_days"`
+	Expired      bool       `json:"expired"`
+}
+
 type instance struct {
-	Clipboard    bool     `json:"clipboard,omitempty"`
-	ID           string   `json:"id"`
-	HostID       string   `json:"host_id"`
-	Name         string   `json:"name"`
-	Index        string   `json:"vm_index"`
-	Seen         *float64 `json:"instance_seen"`
-	HostName     string   `json:"host_name"`
-	HostSeen     *float64 `json:"host_seen"`
-	DiscoveryOK  bool     `json:"discovery_ok"`
-	Online       bool     `json:"host_online"`
-	State        string   `json:"state"`
-	CaptureState string   `json:"capture_state"`
-	FrameAt      *float64 `json:"frame_at"`
-	FrameFresh   bool     `json:"frame_fresh"`
-	Pooled       bool     `json:"pooled"`
-	PowerControl bool     `json:"power_control,omitempty"`
-	PowerAction  string   `json:"power_action,omitempty"`
-	PowerStatus  string   `json:"power_status,omitempty"`
-	PowerDetail  string   `json:"power_detail,omitempty"`
-	Shortcuts    bool     `json:"shortcuts,omitempty"`
-	InputControl bool     `json:"input_control,omitempty"`
+	Rental       *cardRental `json:"rental,omitempty"`
+	Clipboard    bool        `json:"clipboard,omitempty"`
+	ID           string      `json:"id"`
+	HostID       string      `json:"host_id"`
+	Name         string      `json:"name"`
+	Index        string      `json:"vm_index"`
+	Seen         *float64    `json:"instance_seen"`
+	HostName     string      `json:"host_name"`
+	HostSeen     *float64    `json:"host_seen"`
+	DiscoveryOK  bool        `json:"discovery_ok"`
+	Online       bool        `json:"host_online"`
+	State        string      `json:"state"`
+	CaptureState string      `json:"capture_state"`
+	FrameAt      *float64    `json:"frame_at"`
+	FrameFresh   bool        `json:"frame_fresh"`
+	Pooled       bool        `json:"pooled"`
+	PowerControl bool        `json:"power_control,omitempty"`
+	PowerAction  string      `json:"power_action,omitempty"`
+	PowerStatus  string      `json:"power_status,omitempty"`
+	PowerDetail  string      `json:"power_detail,omitempty"`
+	Shortcuts    bool        `json:"shortcuts,omitempty"`
+	InputControl bool        `json:"input_control,omitempty"`
 }
 
 func (s *Server) scanInstance(actor user, row pgx.Row) (instance, error) {
@@ -158,8 +172,32 @@ func (s *Server) listInstances(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	hosts := []namedID{}
-	hostRows, err := s.db.Query(ctx, `SELECT DISTINCT h.id,h.name FROM instances i JOIN hosts h ON h.id=i.host_id
-		WHERE `+instanceScope("$1", "$2")+` ORDER BY h.name,h.id`, user.Role, user.ID)
+	if user.Role == "tenant" {
+		writeJSON(w, 200, map[string]any{"items": items, "total": total, "hosts": hosts})
+		return nil
+	}
+	hostName := "h.name"
+	if user.Role == "admin" {
+		hostName = displayHost
+		if len(items) > 0 {
+			ids := make([]string, len(items))
+			byID := make(map[string]*instance, len(items))
+			for i := range items {
+				ids[i] = items[i].ID
+				byID[items[i].ID] = &items[i]
+			}
+			pool, err := s.poolDevices(ctx, now.Add(-hostTTL), ids)
+			if err != nil {
+				return err
+			}
+			for _, d := range pool {
+				byID[d.ID].Rental = &cardRental{State: d.State, Ready: d.Ready, Reserved: d.Reserved,
+					Tenant: d.Tenant, EndsAt: d.EndsAt, ReminderDays: d.ReminderDays, Expired: d.EndsAt != nil && !d.EndsAt.After(now)}
+			}
+		}
+	}
+	hostRows, err := s.db.Query(ctx, `SELECT DISTINCT h.id,`+hostName+` FROM instances i JOIN hosts h ON h.id=i.host_id
+		WHERE `+instanceScope("$1", "$2")+` ORDER BY 2,h.id`, user.Role, user.ID)
 	if err != nil {
 		return err
 	}

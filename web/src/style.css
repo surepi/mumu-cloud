@@ -101,7 +101,6 @@ nav a,
 .field,
 .pager,
 .controls,
-.hostline,
 .orderRow {
   display: flex;
   align-items: center;
@@ -707,13 +706,6 @@ td.wrap {
   display: flex;
   flex-direction: column;
   gap: 12px;
-}
-.phone .hostline {
-  font-size: 13px;
-  margin-top: -10px;
-}
-.phone .due {
-  color: #435682;
 }
 .phone > .actions {
   margin-top: auto;

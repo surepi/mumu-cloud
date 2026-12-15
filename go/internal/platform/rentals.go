@@ -64,10 +64,25 @@ func (s *Server) listPool(w http.ResponseWriter, r *http.Request) error {
 	if _, err := s.identify(r, false, true); err != nil {
 		return err
 	}
-	rows, err := s.db.Query(r.Context(), `
+	result, err := s.poolDevices(r.Context(), time.Now().Add(-hostTTL), nil)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, 200, result)
+	return nil
+}
+
+// A nil id list selects the inventory. Instance cards only need the current page.
+func (s *Server) poolDevices(ctx context.Context, cutoff time.Time, ids []string) ([]poolDevice, error) {
+	rows, err := s.db.Query(ctx, `
 		SELECT i.id,i.name,i.vm_index,h.name,h.id,COALESCE(p.state,'unlisted'),`+readySQL("$1")+`
  AND NOT EXISTS(SELECT 1 FROM instance_power_tasks t WHERE t.instance_id=i.id AND t.status IN ('queued','running'))
- AND NOT EXISTS(SELECT 1 FROM host_jobs j WHERE j.host_id=i.host_id AND j.status IN ('queued','running')),i.auto_discovered,r.id,u.username,r.ends_at,i.state,i.fault_kind,i.last_fault,i.fault_at,i.recovered_at,(h.template_identity IS NOT NULL AND i.vm_index='0'),COALESCE(m.reason,''),operator.username,m.started_at,
+ AND NOT EXISTS(SELECT 1 FROM host_jobs j WHERE j.host_id=i.host_id AND j.status IN ('queued','running')),i.auto_discovered,r.id,u.username,
+ -- On admin cards, keep the last expiry visible until cleanup. Never reuse a previous tenant's identity.
+ COALESCE(r.ends_at,CASE WHEN $2::text[] IS NOT NULL AND p.state='cleaning'
+ AND NOT (h.template_identity IS NOT NULL AND i.vm_index='0') THEN
+ (SELECT CASE WHEN prev.status='expired' THEN prev.ends_at END FROM rentals prev
+ WHERE prev.instance_id=i.id ORDER BY prev.starts_at DESC,prev.id DESC LIMIT 1) END),i.state,i.fault_kind,i.last_fault,i.fault_at,i.recovered_at,(h.template_identity IS NOT NULL AND i.vm_index='0'),COALESCE(m.reason,''),operator.username,m.started_at,
  COALESCE(h.power_control AND h.token_hash IS NOT NULL AND h.discovery_ok AND h.last_seen>$1 AND i.state<>'missing'
  AND i.binding_identity IS NOT NULL AND NOT EXISTS(SELECT 1 FROM instance_power_tasks t WHERE t.instance_id=i.id AND t.status IN ('queued','running'))
  AND NOT EXISTS(SELECT 1 FROM host_jobs j WHERE j.host_id=h.id AND j.status IN ('queued','running')),false),
@@ -78,11 +93,11 @@ func (s *Server) listPool(w http.ResponseWriter, r *http.Request) error {
 		LEFT JOIN rental_pool p ON p.instance_id=i.id
 		LEFT JOIN rentals r ON r.instance_id=p.instance_id AND r.status='active'
 		LEFT JOIN users u ON u.id=r.tenant_id
-		WHERE p.instance_id IS NOT NULL OR NOT i.auto_discovered OR i.state<>'missing'
+		WHERE ($2::text[] IS NULL AND (p.instance_id IS NOT NULL OR NOT i.auto_discovered OR i.state<>'missing')) OR i.id=ANY($2)
 		ORDER BY h.name,h.id,CASE WHEN i.vm_index ~ '^[0-9]+$' THEN i.vm_index::numeric END,i.vm_index,i.id`,
-		time.Now().Add(-hostTTL))
+		cutoff, ids)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
 	result := []poolDevice{}
@@ -90,15 +105,14 @@ func (s *Server) listPool(w http.ResponseWriter, r *http.Request) error {
 		var device poolDevice
 		if err := rows.Scan(&device.ID, &device.Name, &device.Index, &device.Host, &device.HostID, &device.State, &device.Ready,
 			&device.AutoDiscovered, &device.RentalID, &device.Tenant, &device.EndsAt, &device.DeviceState, &device.FaultKind, &device.LastFault, &device.FaultAt, &device.RecoveredAt, &device.Reserved, &device.Maintenance, &device.MaintenanceBy, &device.MaintenanceAt, &device.PowerAvailable, &device.Binding, &device.ReminderDays); err != nil {
-			return err
+			return nil, err
 		}
 		result = append(result, device)
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	writeJSON(w, 200, result)
-	return nil
+	return result, nil
 }
 
 func (s *Server) enrollDevice(w http.ResponseWriter, r *http.Request) error {

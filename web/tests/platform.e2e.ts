@@ -196,6 +196,10 @@ test('isolated Go server: three roles, video, revocation and monthly order', asy
   await mobile.getByText('我的云手机', { exact: true }).click()
   await expect(mobile.getByText('观看云手机')).toBeVisible()
   expect(await mobile.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+  await expect(mobile.getByLabel('主机', { exact: true })).toHaveCount(0)
+  await expect(mobile.locator('.phone')).not.toContainText(host.name)
+  await expect(mobile.locator('.phone')).toContainText('到期')
+  await expect(mobile.getByText('设备详情')).toHaveCount(0)
   await mobile.screenshot({ path: 'test-results/mobile.png' })
   await mobile.reload()
   await expect(mobile.getByText('观看云手机')).toBeVisible()
@@ -363,7 +367,17 @@ test('two hosts, repeated indices and 100 devices on mobile', async ({ page }) =
     { id: 'second', name: '主机乙' },
   ]
   const devices = Array.from({ length: 100 }, (_, i) => ({
-    name: '手机 ' + (i % 50),
+    name: i === 0 ? 'MuMu安卓设备' : '手机 ' + (i % 50),
+    rental:
+      i === 0
+        ? {
+            state: 'leased',
+            tenant: 'view0',
+            ends_at: '2027-01-13T00:00:00+08:00',
+            reserved: true,
+            reminder_days: 1,
+          }
+        : { state: 'available', ready: true },
     id: 'item' + i,
     host_id: hosts[Math.floor(i / 50)].id,
     host_name: hosts[Math.floor(i / 50)].name,
@@ -390,6 +404,13 @@ test('two hosts, repeated indices and 100 devices on mobile', async ({ page }) =
   await page.goto('/#/admin/instances')
   await expect(page.locator('.phone')).toHaveCount(24)
   await expect(page.getByText('共 100 台')).toBeVisible()
+  const first = page.locator('.phone').first()
+  await expect(first.locator('h2')).toHaveText('云手机 #0')
+  await expect(first).toContainText('view0')
+  await expect(first).toContainText('到期后转为模板')
+  await expect(first.locator('.soon')).toBeVisible()
+  await expect(page.locator('.phone').nth(1)).toContainText('空闲 · 可出租')
+  await page.screenshot({ path: 'test-results/cards.png' })
   unavailable = true
   await page.getByRole('button', { name: '刷新' }).click()
   await expect(page.getByRole('alert')).toContainText('当前显示上次加载的数据')

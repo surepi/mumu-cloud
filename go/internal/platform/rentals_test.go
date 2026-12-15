@@ -63,6 +63,7 @@ func TestRentalLifecycle(t *testing.T) {
 		{Local: "sandbox", Name: "Disposable", Index: "0", State: "ready"},
 		{Local: "retained", Name: "Legacy", Index: "1", State: "ready"},
 	}}
+	report.Ops.DeviceName = "WIN-CARDS"
 	heartbeat := func() []assignment {
 		data := agent.request(t, "POST", "/agent/v1/sync", report, nil, 200)
 		return decode[struct {
@@ -205,6 +206,16 @@ func TestRentalLifecycle(t *testing.T) {
 	if got := list(renter); got.Total != 1 || got.Items[0].ID != testDevice {
 		t.Fatalf("renter scope: %+v", got)
 	}
+	card := list(admin).Items[0]
+	if card.HostName != "WIN-CARDS" || card.Rental == nil || card.Rental.State != "leased" || card.Rental.Tenant == nil || card.Rental.EndsAt == nil || card.Rental.ReminderDays != 1 || card.Rental.Expired {
+		t.Fatalf("admin card: %+v / %+v", card, card.Rental)
+	}
+	if got := list(renter).Items[0]; got.Rental != nil || got.HostName != "" {
+		t.Fatalf("tenant received admin card metadata: %+v", got)
+	}
+	if got := list(oldViewer).Items[0]; got.Rental != nil || got.HostName == "WIN-CARDS" {
+		t.Fatalf("viewer received admin card metadata: %+v", got)
+	}
 	if list(nonOwner).Total != 0 {
 		t.Fatal("unassigned tenant saw a rented instance")
 	}
@@ -283,10 +294,16 @@ func TestRentalLifecycle(t *testing.T) {
 		t.Fatalf("automatic expiry: %q %v", state, err)
 	}
 	assertName("expired")
+	if r := list(admin).Items[0].Rental; r == nil || r.State != "cleaning" || !r.Expired || r.Tenant != nil {
+		t.Fatalf("missing expiry while cleaning: %+v", r)
+	}
 	upload(assigned[0], 2, 409)
 	admin.request(t, "POST", "/api/v1/admin/rentals", rentalBody(successor, time.Minute), nil, 409)
 	cleanup()
 	assertName("clear")
+	if r := list(admin).Items[0].Rental; r == nil || r.State != "available" || r.EndsAt != nil || r.Expired {
+		t.Fatalf("old lease retained after cleanup: %+v", r)
+	}
 
 	next := decode[map[string]any](t, admin.request(t, "POST", "/api/v1/admin/rentals", rentalBody(successor, 12*time.Second), nil, 201))
 	path := preview(nonOwner, testDevice)

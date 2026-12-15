@@ -1,4 +1,4 @@
-import type { Host, Stock } from '../api/types'
+import type { Host, Stock, CardRental } from '../api/types'
 export function date(v?: string | number | null) {
   return v ? new Date(typeof v === 'number' ? v * 1000 : v).toLocaleString('sv-SE', { hour12: false }) : '—'
 }
@@ -51,4 +51,20 @@ export function stats(list: Stock[], host: Host) {
     stock.filter((x) => x.state === 'cleaning' && !x.reserved).length,
     stock.filter((x) => fault(x, host)).length,
   ]
+}
+
+export function phoneTitle(index: string, name: string) {
+  const title = '云手机 #' + index
+  return !name || name.trim() === 'MuMu安卓设备' || name.trim() === 'MuMu安卓设备-' + index
+    ? title
+    : title + ' · ' + name
+}
+
+export function rentalLabel(r: CardRental) {
+  if (r.reserved && (!r.ends_at || r.expired)) return '模板专用'
+  if (r.state === 'leased') return r.expired ? '已到期 · 待回收' : '已出租'
+  if (r.state === 'available') return r.ready ? '空闲 · 可出租' : '空闲 · 暂不可出租'
+  if (r.state === 'cleaning') return '待清理'
+  if (r.state === 'retired') return '已退役'
+  return '未上架'
 }

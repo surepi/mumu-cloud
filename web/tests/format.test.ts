@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest'
-import { money, stats, templates, fault } from '../src/shared/format'
+import { money, stats, templates, fault, phoneTitle, rentalLabel } from '../src/shared/format'
 import { point, gestureInput } from '../src/features/preview/point'
 import { annexBCodec } from '../src/features/preview/video'
 import type { Stock, Host } from '../src/api/types'
@@ -40,4 +40,19 @@ test('long press, swipe and rotation respect the current video dimensions', () =
   expect(gestureInput(start, start, 800, false)?.kind).toBe('tap')
   expect(gestureInput(start, { ...start, x: 100 }, 800, true)?.kind).toBe('swipe')
   expect(gestureInput(start, { ...start, width: 100, height: 200 }, 800, true)).toBeNull()
+})
+
+test('device names and rental status are independent of power state', () => {
+  expect(phoneTitle('0', 'MuMu安卓设备')).toBe('云手机 #0')
+  expect(phoneTitle('2', 'MuMu安卓设备-2')).toBe('云手机 #2')
+  expect(phoneTitle('2', '办公手机')).toBe('云手机 #2 · 办公手机')
+  const card = { state: 'available', ready: true, reserved: false, expired: false, reminder_days: 0 as const }
+  expect(rentalLabel(card)).toBe('空闲 · 可出租')
+  expect(rentalLabel({ ...card, ready: false })).toBe('空闲 · 暂不可出租')
+  expect(rentalLabel({ ...card, state: 'unlisted' })).toBe('未上架')
+  expect(rentalLabel({ ...card, state: 'cleaning' })).toBe('待清理')
+  const reserved = { ...card, state: 'leased', ready: false, reserved: true, ends_at: '2027-01-13' }
+  expect(rentalLabel(reserved)).toBe('已出租')
+  expect(rentalLabel({ ...reserved, expired: true })).toBe('模板专用')
+  expect(rentalLabel({ ...card, state: 'cleaning', reserved: true })).toBe('模板专用')
 })

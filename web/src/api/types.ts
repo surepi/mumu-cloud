@@ -15,7 +15,17 @@ export interface Named {
   id: string
   name: string
 }
+export interface CardRental {
+  state: string
+  ready: boolean
+  reserved: boolean
+  tenant?: string
+  ends_at?: string
+  reminder_days: 0 | 1 | 3
+  expired: boolean
+}
 export interface Device extends Named {
+  rental?: CardRental
   host_id: string
   host_name: string
   vm_index: string

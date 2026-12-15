@@ -1,19 +1,21 @@
 <script setup lang="ts">
 import { ref, watch, computed, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
-import { Smartphone, Play, Power, RotateCw, X, Monitor } from 'lucide-vue-next'
-import { api, HttpError, useData, useAuth, useAction } from '../api'
+import { Play, Power, RotateCw, X } from 'lucide-vue-next'
+import { api, HttpError, notify, useData, useAuth, useAction } from '../api'
 import type { Listing, Rental, Device } from '../api/types'
-import { states, jobs, active, date } from '../shared/format'
+import { states, jobs, active, date, phoneTitle } from '../shared/format'
+import PhoneSummary from './PhoneSummary.vue'
 import Page from '../shared/Page.vue'
 import Pager from '../shared/Pager.vue'
 import Preview from './preview/Preview.vue'
 const role = useAuth().user!.role,
   tenant = role === 'tenant'
 const page = ref(1),
-  host = ref(String(useRoute().query.host || '')),
+  host = ref(tenant ? '' : String(useRoute().query.host || '')),
   state = ref(''),
   size = 24
+const phoneStates = { ...states, ready: '运行中' }
 const watching = ref<Device[]>([])
 const previews = ref<HTMLElement>()
 const { busy, run } = useAction()
@@ -51,8 +53,21 @@ watch([host, state], () => {
   else void refresh()
 })
 watch(page, () => void refresh())
-watch(data, (value) => {
+watch(data, (value, previous) => {
   if (!value) return
+  // Initial loads and repeated polls also carry the last successful task.
+  const completed = value.items.filter((d) => {
+    const last = previous?.visible.get(d.id)
+    return (
+      d.power_status === 'succeeded' && active(last?.power_status) && last?.power_action === d.power_action
+    )
+  })
+  if (completed.length)
+    notify(
+      completed
+        .map((d) => d.host_name + ' / #' + d.vm_index + ' ' + jobs[d.power_action!] + '成功')
+        .join('、'),
+    )
   page.value = Math.min(page.value, Math.max(1, Math.ceil(value.total / size)))
   watching.value = watching.value
     .filter(
@@ -70,15 +85,21 @@ function toggle(d: Device) {
 }
 function power(d: Device, action: string) {
   if (role !== 'admin' || !d.power_control) return
-  if (!confirm('确认' + jobs[action] + ' ' + d.host_name + ' / #' + d.vm_index + ' ' + d.name + '？')) return
+  if (!confirm('确认' + jobs[action] + ' ' + d.host_name + ' / ' + phoneTitle(d.vm_index, d.name) + '？'))
+    return
   void run(async () => {
     await api('/admin/instances/' + d.id + '/power', 'POST', { action })
+    notify('已提交电源任务')
     await refresh()
-  }, '已提交电源任务')
+  })
 }
 function giveBack(d: Device) {
   const r = leases.value.get(d.id)
-  if (!r || r.reserved || !confirm('归还 #' + d.vm_index + ' ' + d.name + ' 后将立即失去访问权。确认归还？'))
+  if (
+    !r ||
+    r.reserved ||
+    !confirm('归还 ' + phoneTitle(d.vm_index, d.name) + ' 后将立即失去访问权。确认归还？')
+  )
     return
   void run(async () => {
     await api('/rentals/' + r.id + '/return', 'POST')
@@ -103,7 +124,7 @@ function giveBack(d: Device) {
         <h2>即将到期</h2>
         <div class="row grant" v-for="r in reminders" :key="r.id">
           <div>
-            <strong>#{{ r.vm_index }} {{ r.instance_name }}</strong>
+            <strong>{{ phoneTitle(r.vm_index, r.instance_name) }}</strong>
             <small>{{ r.reminder_days === 1 ? '24' : '72' }} 小时内到期 · {{ date(r.ends_at) }}</small>
           </div>
           <span v-if="r.reserved">到期转模板，不可续费</span>
@@ -124,39 +145,23 @@ function giveBack(d: Device) {
       </section>
       <div class="row filters">
         <div class="actions">
-          <select aria-label="主机" v-model="host">
+          <select v-if="!tenant" aria-label="主机" v-model="host">
             <option value="">全部主机</option>
             <option v-for="h in data.hosts" :key="h.id" :value="h.id">{{ h.name }}</option>
           </select>
           <select aria-label="实例状态" v-model="state">
             <option value="">全部状态</option>
-            <option v-for="(name, k) in states" :key="k" :value="k">{{ name }}</option>
+            <option v-for="(name, k) in phoneStates" :key="k" :value="k">{{ name }}</option>
           </select>
         </div>
         <span>共 {{ data.total }} 台</span>
       </div>
       <div class="phones grid gap-4">
         <article v-for="d in data.items" :key="d.id" class="card phone">
-          <div class="row">
-            <span class="symbol"><Smartphone /></span>
-            <span
-              class="tag"
-              :class="d.host_online && d.state === 'ready' ? 'ok' : d.state === 'stopped' ? '' : 'warn'"
-            >
-              {{ !d.host_online ? '主机离线' : !d.discovery_ok ? '扫描失败' : states[d.state] }}
-            </span>
-          </div>
-          <h2>{{ d.name }}</h2>
-          <p class="hostline">
-            <Monitor />
-            {{ d.host_name }} · #{{ d.vm_index }}
-          </p>
-          <template v-if="leases.get(d.id)">
-            <p class="due">到期时间 {{ date(leases.get(d.id)?.ends_at) }}</p>
-            <small v-if="leases.get(d.id)?.reserved">到期后转为模板，不可续费</small>
-          </template>
-          <details>
+          <PhoneSummary :device="d" :lease="leases.get(d.id)" :role="role" />
+          <details v-if="!tenant">
             <summary>设备详情</summary>
+            <small>模拟器名称 {{ d.name }}</small>
             <small>
               主机在线 {{ date(d.host_seen) }}
               <br />
@@ -173,8 +178,11 @@ function giveBack(d: Device) {
                       : '空闲'
               }}
             </small>
+            <small v-if="d.power_status === 'succeeded'">
+              最近任务 {{ jobs[d.power_action!] }}成功 · {{ d.power_detail }}
+            </small>
           </details>
-          <small v-if="d.power_status">
+          <small v-if="d.power_status && d.power_status !== 'succeeded'" role="status">
             {{ jobs[d.power_action!] }} · {{ jobs[d.power_status] }} {{ d.power_detail }}
           </small>
           <div class="actions">
